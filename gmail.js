@@ -1,1 +1,218 @@
+const { google } = require("googleapis");
 
+const OWN_DOMAINS = ["@sibotherm.com"];
+const IGNORED_SENDERS = [
+  "forms-receipts-noreply@google.com",
+  "noreply",
+  "no-reply",
+  "mailer-daemon",
+  "@uniprest.ro",
+  "@romstal.ro",
+  "@blackseasuppliers.ro",
+  "@pallex.ro",
+  "@bilytrans.ro",
+  "@gw-world.com"
+];
+
+let labelNameToId = new Map();
+let labelIdToName = new Map();
+let emailToContactName = new Map();
+
+function createClients(auth) {
+  return {
+    gmail: google.gmail({ version: "v1", auth }),
+    people: google.people({ version: "v1", auth })
+  };
+}
+
+async function syncMetadata(auth) {
+  const { gmail, people } = createClients(auth);
+
+  const lRes = await gmail.users.labels.list({ userId: "me" });
+  const n2i = new Map();
+  const i2n = new Map();
+  for (const l of lRes.data.labels || []) {
+    n2i.set(l.name, l.id);
+    i2n.set(l.id, l.name);
+  }
+  labelNameToId = n2i;
+  labelIdToName = i2n;
+
+  const contactsMap = new Map();
+  let pageToken = null;
+  do {
+    const cRes = await people.people.connections.list({
+      resourceName: "people/me",
+      pageSize: 1000,
+      pageToken,
+      personFields: "names,emailAddresses"
+    });
+    for (const p of cRes.data.connections || []) {
+      const displayName = p.names?.[0]?.displayName || "";
+      for (const em of p.emailAddresses || []) {
+        if (em.value) contactsMap.set(em.value.trim().toLowerCase(), displayName);
+      }
+    }
+    pageToken = cRes.data.nextPageToken;
+  } while (pageToken);
+
+  emailToContactName = contactsMap;
+  console.log(`✅ [METADATA] ${labelNameToId.size} etichete și ${emailToContactName.size} adrese din agendă sincronizate.`);
+}
+
+function getContactByEmail(email) {
+  return emailToContactName.get((email || "").trim().toLowerCase()) || "";
+}
+
+function getLabelNames(labelIds = []) {
+  return labelIds.map(id => labelIdToName.get(id)).filter(Boolean);
+}
+
+function parseEmailAddress(headerVal = "") {
+  const m = headerVal.match(/<([^>]+)>/);
+  return (m ? m[1] : headerVal).trim().toLowerCase();
+}
+
+function shouldIgnoreSender(email) {
+  if (!email) return true;
+  if (OWN_DOMAINS.some(d => email.endsWith(d))) return true;
+  return IGNORED_SENDERS.some(p => email.includes(p));
+}
+
+function extractBodyText(payload) {
+  if (!payload) return "";
+  if (payload.mimeType === "text/plain" && payload.body?.data) {
+    return Buffer.from(payload.body.data, "base64").toString("utf8");
+  }
+  if (payload.parts) {
+    for (const part of payload.parts) {
+      if (part.mimeType === "text/plain" && part.body?.data) {
+        return Buffer.from(part.body.data, "base64").toString("utf8");
+      }
+    }
+    for (const part of payload.parts) {
+      const nested = extractBodyText(part);
+      if (nested) return nested;
+    }
+  }
+  if (payload.body?.data) {
+    return Buffer.from(payload.body.data, "base64")
+      .toString("utf8")
+      .replace(/<[^>]+>/g, " ");
+  }
+  return "";
+}
+
+function getHeader(headers = [], name) {
+  return headers.find(h => h.name.toLowerCase() === name.toLowerCase())?.value || "";
+}
+
+async function findHistoricalLabelsForSender(gmail, email) {
+  const res = await gmail.users.threads.list({
+    userId: "me",
+    q: `from:${email} has:userlabels`,
+    maxResults: 5
+  });
+  const found = new Set();
+  for (const t of res.data.threads || []) {
+    const tData = await gmail.users.threads.get({ userId: "me", id: t.id, format: "METADATA" });
+    for (const m of tData.data.messages || []) {
+      for (const name of getLabelNames(m.labelIds)) found.add(name);
+    }
+  }
+  return [...found];
+}
+
+async function applyLabels(gmail, threadId, labelNames) {
+  const addLabelIds = [...new Set(labelNames.map(n => labelNameToId.get(n)).filter(Boolean))];
+  if (!addLabelIds.length) return;
+  await gmail.users.threads.modify({
+    userId: "me",
+    id: threadId,
+    requestBody: { addLabelIds }
+  });
+}
+
+function encodeUtf8Header(text) {
+  return `=?UTF-8?B?${Buffer.from(text, "utf8").toString("base64")}?=`;
+}
+
+async function upsertTechnicalDraft(gmail, { threadId, lastMessage, htmlBody, plainBody }) {
+  const headers = lastMessage.payload.headers || [];
+  const fromEmail = parseEmailAddress(getHeader(headers, "From"));
+  const rawSubject = getHeader(headers, "Subject") || "";
+  const subject = /^re:/i.test(rawSubject) ? rawSubject : `Re: ${rawSubject}`;
+  const rfcMessageId = getHeader(headers, "Message-ID");
+  const references = [getHeader(headers, "References"), rfcMessageId].filter(Boolean).join(" ");
+
+  const allRecipients = `${getHeader(headers, "To")},${getHeader(headers, "Cc")}`
+    .split(",")
+    .map(parseEmailAddress)
+    .filter(e => e && e.includes("@") && e !== fromEmail && !OWN_DOMAINS.some(d => e.endsWith(d)));
+  const ccUnique = [...new Set(allRecipients)];
+
+  const markedHtml = `<!-- sibo-ai-draft --><div style="font-family:'Google Sans',Arial,sans-serif;font-size:10pt;color:#222;">${htmlBody}</div>`;
+  const boundary = "SIBO_AI_DRAFT_V1";
+  const mimeLines = [
+    `To: ${fromEmail}`,
+    ccUnique.length ? `Cc: ${ccUnique.join(", ")}` : "",
+    `Subject: ${encodeUtf8Header(subject)}`,
+    rfcMessageId ? `In-Reply-To: ${rfcMessageId}` : "",
+    references ? `References: ${references}` : "",
+    "MIME-Version: 1.0",
+    `Content-Type: multipart/alternative; boundary="${boundary}"`,
+    "",
+    `--${boundary}`,
+    "Content-Type: text/plain; charset=UTF-8",
+    "",
+    plainBody,
+    "",
+    `--${boundary}`,
+    "Content-Type: text/html; charset=UTF-8",
+    "",
+    markedHtml,
+    "",
+    `--${boundary}--`
+  ].filter(line => line !== null);
+
+  const raw = Buffer.from(mimeLines.join("\r\n"), "utf8")
+    .toString("base64")
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/, "");
+
+  // Șterge doar ciorna anterioară creată tot de Sibo-AI în același fir (nu atinge ciornele colegilor)
+  const draftsList = await gmail.users.drafts.list({ userId: "me" });
+  for (const d of draftsList.data.drafts || []) {
+    if (d.message?.threadId === threadId) {
+      const fullDraft = await gmail.users.drafts.get({ userId: "me", id: d.id, format: "FULL" });
+      const rawDraftText = JSON.stringify(fullDraft.data.message?.payload || "");
+      const decodedCheck = Buffer.from(
+        fullDraft.data.message?.payload?.parts?.[1]?.body?.data || "",
+        "base64"
+      ).toString("utf8");
+      if (decodedCheck.includes("<!-- sibo-ai-draft -->") || rawDraftText.includes("SIBO_AI_DRAFT_V1")) {
+        await gmail.users.drafts.delete({ userId: "me", id: d.id });
+      }
+    }
+  }
+
+  await gmail.users.drafts.create({
+    userId: "me",
+    requestBody: { message: { threadId, raw } }
+  });
+}
+
+module.exports = {
+  createClients,
+  syncMetadata,
+  getContactByEmail,
+  getLabelNames,
+  parseEmailAddress,
+  shouldIgnoreSender,
+  extractBodyText,
+  getHeader,
+  findHistoricalLabelsForSender,
+  applyLabels,
+  upsertTechnicalDraft
+};
