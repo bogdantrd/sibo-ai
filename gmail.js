@@ -133,11 +133,21 @@ async function applyLabels(gmail, threadId, labelNames) {
   });
 }
 
+function buildReplySubject(rawSubject = "") {
+  const cleaned = rawSubject
+    .replace(/\bsibotherm\.com\b/gi, "")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+  if (!cleaned) return "Re:";
+  return /^re:/i.test(cleaned) ? cleaned : `Re: ${cleaned}`;
+}
+
 async function upsertTechnicalDraft(gmail, { threadId, lastMessage, plainBody }) {
   const headers = lastMessage.payload.headers || [];
   const fromEmail = parseEmailAddress(getHeader(headers, "From"));
-  const rawSubject = getHeader(headers, "Subject") || "";
-  const subject = /^re:/i.test(rawSubject) ? rawSubject : `Re: ${rawSubject}`;
+  const subject = buildReplySubject(getHeader(headers, "Subject") || "");
+  const rfcMessageId = getHeader(headers, "Message-ID");
+  const references = [getHeader(headers, "References"), rfcMessageId].filter(Boolean).join(" ");
 
   const ccUnique = [
     ...new Set(
@@ -148,6 +158,7 @@ async function upsertTechnicalDraft(gmail, { threadId, lastMessage, plainBody })
     )
   ];
 
+  // Șterge doar ciornele anterioare create tot de Sibo-AI în acest fir
   const draftsList = await gmail.users.drafts.list({ userId: "me" });
   for (const d of draftsList.data.drafts || []) {
     if (d.message?.threadId === threadId) {
@@ -163,6 +174,9 @@ async function upsertTechnicalDraft(gmail, { threadId, lastMessage, plainBody })
     `To: ${fromEmail}`,
     ccUnique.length ? `Cc: ${ccUnique.join(", ")}` : "",
     `Subject: ${subject}`,
+    rfcMessageId ? `In-Reply-To: ${rfcMessageId}` : "",
+    references ? `References: ${references}` : "",
+    "MIME-Version: 1.0",
     "Content-Type: text/plain; charset=UTF-8",
     "",
     plainBody
