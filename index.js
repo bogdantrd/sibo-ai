@@ -29,28 +29,50 @@ let isPolling = false;
 const processedMessages = new Set();
 const pendingThreads = new Map();
 
+async function callGeminiWithFallback(params) {
+  const primaryModel = process.env.GEMINI_MODEL || "gemini-2.5-pro";
+  try {
+    return await ai.models.generateContent({ ...params, model: primaryModel });
+  } catch (err) {
+    if (primaryModel !== "gemini-2.5-flash") {
+      console.warn(`⚠️ [GEMINI] Eroare pe ${primaryModel} (${err.message}), reîncerc pe gemini-2.5-flash...`);
+      return await ai.models.generateContent({ ...params, model: "gemini-2.5-flash" });
+    }
+    throw err;
+  }
+}
+
 async function processThread(threadId) {
   try {
     const threadRes = await gmail.users.threads.get({ userId: "me", id: threadId, format: "FULL" });
     const messages = threadRes.data.messages || [];
-    if (!messages.length) return;
+    if (!messages.length) return { status: "empty" };
 
     const lastMsg = messages[messages.length - 1];
-    if ((lastMsg.labelIds || []).includes("SENT") || (lastMsg.labelIds || []).includes("DRAFT")) return;
+    if ((lastMsg.labelIds || []).includes("SENT") || (lastMsg.labelIds || []).includes("DRAFT")) {
+      return { status: "already_replied" };
+    }
 
     const senderEmail = gmailHelper.parseEmailAddress(
       gmailHelper.getHeader(lastMsg.payload.headers, "From")
     );
-    if (gmailHelper.shouldIgnoreSender(senderEmail)) return;
+    const subject = gmailHelper.getHeader(lastMsg.payload.headers, "Subject");
+    console.log(`🔎 [ANALIZĂ] Verific firul de la ${senderEmail} („${subject}”)...`);
 
-    // Colectăm etichetele deja prezente pe fir
+    if (gmailHelper.shouldIgnoreSender(senderEmail)) {
+      console.log(`ℹ️ [IGNORAT] Expeditor exclus: ${senderEmail}`);
+      return { status: "ignored_sender" };
+    }
+
     const threadLabelSet = new Set();
     for (const m of messages) {
       for (const name of gmailHelper.getLabelNames(m.labelIds)) threadLabelSet.add(name);
     }
-    if ([...threadLabelSet].some(isSkippedLabel)) return;
+    if ([...threadLabelSet].some(isSkippedLabel)) {
+      console.log(`ℹ️ [IGNORAT] Firul are etichetă exclusă.`);
+      return { status: "skipped_label" };
+    }
 
-    // Verificăm Contactul și istoricul de etichete al expeditorului
     const contactName = gmailHelper.getContactByEmail(senderEmail);
     const hasContactCode = CONTACT_CODE_REGEX.test(contactName);
     const contactInferredLabels = inferLabelsFromContact(contactName);
@@ -70,42 +92,48 @@ async function processThread(threadId) {
     const isExistingBeneficiary = hasContactCode || allClientLabels.size > 0;
     if (!isExistingBeneficiary) {
       console.log(`ℹ️ [SKIP] ${senderEmail} nu este încă marcat ca beneficiar.`);
-      return;
+      return { status: "not_beneficiary" };
     }
 
-    // Construim istoricul conversației din fir
+    // Adunăm toate mesajele consecutive ale clientului de după ultimul răspuns trimis de Sibotherm
+    const unansweredTexts = [];
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if ((messages[i].labelIds || []).includes("SENT")) break;
+      unansweredTexts.unshift(gmailHelper.extractBodyText(messages[i].payload).trim());
+    }
+    const unansweredCombined = unansweredTexts.filter(Boolean).join("\n\n");
+
     const conversationText = messages
       .slice(-6)
       .map(m => {
         const from = gmailHelper.getHeader(m.payload.headers, "From");
         const date = gmailHelper.getHeader(m.payload.headers, "Date");
-        const text = gmailHelper.extractBodyText(m.payload).trim().slice(0, 4000);
+        const text = gmailHelper.extractBodyText(m.payload).trim().slice(0, 3500);
         return `[${date}] ${from}:\n${text}`;
       })
       .join("\n\n---\n\n");
 
-    const latestQuestionText = gmailHelper.extractBodyText(lastMsg.payload).trim();
-    const subject = gmailHelper.getHeader(lastMsg.payload.headers, "Subject");
     const isWhatsAppThread = subject.includes("WhatsApp");
     const clientProfile = describeClientProfile(contactName, [...allClientLabels]);
-    const knowledgeContext = getKnowledgeForQuery(`${subject}\n${latestQuestionText}`);
+    const knowledgeContext = getKnowledgeForQuery(`${subject}\n${unansweredCombined}`);
+
+    console.log(`🧠 [GEMINI] Generez răspunsul tehnic pentru ${senderEmail}...`);
 
     const systemInstruction = `Ești inginerul de suport tehnic Sibotherm (semnezi ca Flavius) și pregătești ciorne de răspuns pentru beneficiarii existenți.
 REGULI OBLIGATORII:
-1. Analizează ultimul mesaj al beneficiarului. Dacă NU conține nicio întrebare tehnică sau de șantier/exploatare (de exemplu este doar „Mulțumesc”, o dovadă de plată OP, o confirmare scurtă), setează isTechnicalQuestion = false.
-2. Dacă este întrebare tehnică, răspunde EXCLUSIV pe baza informațiilor din BAZA TEHNICĂ VECTORS și ȘABLOANE, adaptat la echipamentele și serviciile pe care beneficiarul le are deja în profil. Nu inventa parametri, prețuri sau linkuri inexistente în bază.
+1. Analizează toate mesajele beneficiarului rămase fără răspuns în fir. Dacă niciunul nu conține o întrebare tehnică sau de șantier/exploatare (de exemplu este doar „Mulțumesc” sau o dovadă de plată OP), setează isTechnicalQuestion = false.
+2. Dacă există o întrebare tehnică rămasă fără răspuns, răspunde EXCLUSIV pe baza informațiilor din BAZA TEHNICĂ VECTORS și ȘABLOANE MAIL, adaptat la echipamentele și serviciile beneficiarului. Nu inventa parametri, prețuri sau linkuri inexistente în bază.
 3. Stilul Sibotherm către client:
-   - Adresare politicoasă cu „dvs”, dar fără introduceri lungi („Bună ziua, vă mulțumim pentru mesaj...”). Intră direct în răspuns pe puncte numerotate (1., 2., 3.) sau cu un subtitlu scurt.
-   - Dacă beneficiarul semnalează o eroare sau o funcționare neclară (ex. AHS, fluxostat E8, debite, curbe) și lipsesc date pentru diagnostic, cere punctual exact poza cu parametrii din controller sau verificarea parametrului concret.
+   - Adresare cu „dvs”, fără introduceri lungi. Intră direct în răspuns pe puncte numerotate (1., 2.) sau subtitluri scurte.
+   - Dacă beneficiarul semnalează o eroare sau o funcționare neclară și lipsesc date, cere punctual poza cu parametrii din controller sau verificarea parametrului concret.
    - Folosește ghilimele românești „” și evită expresia „de zile”.
-   - Dacă este fir de e-mail normal, integrează linkurile relevante din bază cu <a href="URL">text</a> și încheie exact cu:
+   - Pe e-mail normal, integrează linkurile relevante cu <a href="URL">text</a> și încheie exact cu:
      <br>---<br><a href="https://www.sibotherm.com/">sibotherm.com</a><br>Flavius<br>0750400196
-   - Dacă este fir WhatsApp (${isWhatsAppThread}), scrie răspunsul mai scurt, fără HTML complex și fără semnătură pe 3 rânduri.
-4. La additionalLabels poți propune DOAR etichete din lista: ${ASSIGNABLE_PRODUCT_LABELS.join(", ")}, strict dacă rezultă clar din profil/mesaj.`;
+   - Pe fir WhatsApp (${isWhatsAppThread}), scrie scurt, fără semnătură pe 3 rânduri.
+4. La additionalLabels propune DOAR etichete din lista: ${ASSIGNABLE_PRODUCT_LABELS.join(", ")}, strict dacă rezultă clar din profil/mesaj.`;
 
-    const response = await ai.models.generateContent({
-      model: process.env.GEMINI_MODEL || "gemini-2.5-pro",
-      contents: `PROFIL BENEFICIAR:\n${clientProfile}\n\nSUBIECT FIR: ${subject}\n\nCONVERSAȚIE:\n${conversationText}\n\n${knowledgeContext}`,
+    const response = await callGeminiWithFallback({
+      contents: `PROFIL BENEFICIAR:\n${clientProfile}\n\nSUBIECT FIR: ${subject}\n\nMESAJE CLIENT FĂRĂ RĂSPUNS:\n${unansweredCombined}\n\nISTORIC CONVERSAȚIE:\n${conversationText}\n\n${knowledgeContext}`,
       config: {
         systemInstruction,
         temperature: 0.2,
@@ -126,7 +154,6 @@ REGULI OBLIGATORII:
 
     const result = JSON.parse(response.text);
 
-    // Aplicăm pe fir etichetele moștenite din Contact/istoric + cele valide confirmate
     const validExtra = (result.additionalLabels || []).filter(l =>
       ASSIGNABLE_PRODUCT_LABELS.includes(l)
     );
@@ -140,7 +167,7 @@ REGULI OBLIGATORII:
 
     if (!result.isTechnicalQuestion) {
       console.log(`ℹ️ [FĂRĂ CIORNĂ TEHNICĂ] ${senderEmail}: ${result.reason}`);
-      return;
+      return { status: "not_technical", reason: result.reason };
     }
 
     await gmailHelper.upsertTechnicalDraft(gmail, {
@@ -149,9 +176,11 @@ REGULI OBLIGATORII:
       htmlBody: result.replyHtml,
       plainBody: result.replyPlain
     });
-    console.log(`📝 [CIORNĂ CREATĂ] Răspuns tehnic pregătit pentru ${senderEmail} (${subject})`);
+    console.log(`📝 [CIORNĂ CREATĂ] Răspuns tehnic salvat în Gmail pentru ${senderEmail} („${subject}”)`);
+    return { status: "draft_created", subject };
   } catch (err) {
     console.error(`❌ [EROARE FIR]:`, err.message);
+    return { status: "error", error: err.message };
   }
 }
 
@@ -171,20 +200,20 @@ async function pollGmailHistory() {
         if (!msg || processedMessages.has(msg.id)) continue;
         processedMessages.add(msg.id);
         if (processedMessages.size > 1500) {
-          const first = processedMessages.values().next().value;
-          processedMessages.delete(first);
+          processedMessages.delete(processedMessages.values().next().value);
         }
 
         if ((msg.labelIds || []).includes("SENT") || (msg.labelIds || []).includes("DRAFT")) continue;
 
-        // Debounce 45 secunde pe fir (grupează completările rapide sau mesajele de WhatsApp)
+        const delayMs = 15000;
+        console.log(`📩 [DETECTAT] Mesaj nou intrat în Gmail, procesez în 15s...`);
         if (pendingThreads.has(msg.threadId)) clearTimeout(pendingThreads.get(msg.threadId));
         pendingThreads.set(
           msg.threadId,
           setTimeout(() => {
             pendingThreads.delete(msg.threadId);
             processThread(msg.threadId);
-          }, 45000)
+          }, delayMs)
         );
       }
     }
@@ -204,7 +233,26 @@ async function pollGmailHistory() {
 
 app.get("/", (_req, res) => res.send("Sibo-AI activ"));
 
-const PORT = process.env.PORT || 10001;
+// Rută de test rapid pe ultimul fir al unei adrese, fără să mai trimiți mail nou
+app.get("/test", async (req, res) => {
+  try {
+    const email = (req.query.email || "").trim();
+    if (!email) return res.status(400).send("Adaugă ?email=adresa@exemplu.com");
+    const list = await gmail.users.threads.list({
+      userId: "me",
+      q: `from:${email} -subject:SMSForwarder`,
+      maxResults: 1
+    });
+    const threadId = list.data.threads?.[0]?.id;
+    if (!threadId) return res.status(404).send(`Nu am găsit fir de la ${email}`);
+    const outcome = await processThread(threadId);
+    res.json(outcome);
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+const PORT = process.env.PORT || 10000;
 app.listen(PORT, async () => {
   console.log(`🚀 Sibo-AI pornit pe portul ${PORT}`);
   const profile = await gmail.users.getProfile({ userId: "me" });
