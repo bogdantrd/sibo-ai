@@ -125,7 +125,7 @@ REGULI OBLIGATORII:
 3. Stil și lungime:
    - Scurt, clar și direct la obiect, fără fraze de umplutură sau repetiții.
    - Adresare cu „dvs”, fără introduceri lungi; intră direct pe puncte numerotate (1., 2.) sau fraze scurte.
-   - Pune cel mult un link relevant per punct/subiect, direct ca URL curat (fără cod HTML).
+   - Pune cel mult un link relevant per punct/subiect. În replyHtml, folosește hyperlink scurt și descriptiv (<a href="URL_EXACT">Text scurt</a>), fără a afișa URL-ul brut lung. În replyPlain, păstrează URL-ul curat.
    - Dacă lipsesc date pentru o problemă/eroare, cere punctual doar poza cu parametrii din controller sau verificarea concretă.
    - Folosește ghilimele românești „” și evită expresia „de zile”.
    - Dacă apar nemulțumiri sau acuze privind partea financiară, calitatea proiectelor, lucrărilor ori ce nu s-a executat/verificat pe șantier: păstrează un ton calm, politicos și echilibrat (fără defensivă sau polemică), raportează-te la datele tehnice/proiect, „Vom remedia greșeala”.
@@ -134,7 +134,7 @@ REGULI OBLIGATORII:
      sibotherm.com
      Flavius
      0750400196
-   - Pe fir WhatsApp (${isWhatsAppThread}), scrie și mai scurt, fără semnătură.
+   - Pe fir WhatsApp (${isWhatsAppThread}), scrie și mai scurt, fără semnătură și lasă replyHtml gol ("").
 4. La additionalLabels propune DOAR etichete din lista: ${ASSIGNABLE_PRODUCT_LABELS.join(", ")}, strict dacă rezultă clar din profil/mesaj.`;
 
     const response = await callGeminiWithFallback({
@@ -149,9 +149,10 @@ REGULI OBLIGATORII:
             isTechnicalQuestion: { type: Type.BOOLEAN },
             additionalLabels: { type: Type.ARRAY, items: { type: Type.STRING } },
             replyPlain: { type: Type.STRING },
+            replyHtml: { type: Type.STRING },
             reason: { type: Type.STRING }
           },
-          required: ["isTechnicalQuestion", "additionalLabels", "replyPlain", "reason"]
+          required: ["isTechnicalQuestion", "additionalLabels", "replyPlain", "replyHtml", "reason"]
         }
       }
     });
@@ -177,7 +178,8 @@ REGULI OBLIGATORII:
     await gmailHelper.upsertTechnicalDraft(gmail, {
       threadId,
       lastMessage: lastMsg,
-      plainBody: result.replyPlain
+      plainBody: result.replyPlain,
+      htmlBody: isWhatsAppThread ? "" : result.replyHtml
     });
     console.log(`📝 [CIORNĂ CREATĂ] Răspuns tehnic salvat în Gmail pentru ${senderEmail} („${subject}”)`);
     return { status: "draft_created", subject };
