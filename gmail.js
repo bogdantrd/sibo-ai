@@ -148,7 +148,6 @@ async function upsertTechnicalDraft(gmail, { threadId, lastMessage, plainBody })
     )
   ];
 
-  // Șterge doar ciornele anterioare create tot de Sibo-AI în acest fir
   const draftsList = await gmail.users.drafts.list({ userId: "me" });
   for (const d of draftsList.data.drafts || []) {
     if (d.message?.threadId === threadId) {
@@ -157,3 +156,45 @@ async function upsertTechnicalDraft(gmail, { threadId, lastMessage, plainBody })
       if (bodyText.includes("0750400196") && bodyText.includes("sibotherm.com")) {
         await gmail.users.drafts.delete({ userId: "me", id: d.id });
       }
+    }
+  }
+
+  const headerLines = [
+    `To: ${fromEmail}`,
+    ccUnique.length ? `Cc: ${ccUnique.join(", ")}` : "",
+    `Subject: ${subject}`,
+    "Content-Type: text/plain; charset=UTF-8",
+    "",
+    plainBody
+  ].filter(Boolean);
+
+  const raw = Buffer.from(headerLines.join("\r\n"), "utf8")
+    .toString("base64")
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/, "");
+
+  await gmail.users.drafts.create({
+    userId: "me",
+    requestBody: {
+      message: {
+        threadId,
+        raw
+      }
+    }
+  });
+}
+
+module.exports = {
+  createClients,
+  syncMetadata,
+  getContactByEmail,
+  getLabelNames,
+  parseEmailAddress,
+  shouldIgnoreSender,
+  extractBodyText,
+  getHeader,
+  findHistoricalLabelsForSender,
+  applyLabels,
+  upsertTechnicalDraft
+};
