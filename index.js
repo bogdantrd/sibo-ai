@@ -95,7 +95,6 @@ async function processThread(threadId) {
       return { status: "not_beneficiary" };
     }
 
-    // Adunăm toate mesajele consecutive ale clientului de după ultimul răspuns trimis de Sibotherm
     const unansweredTexts = [];
     for (let i = messages.length - 1; i >= 0; i--) {
       if ((messages[i].labelIds || []).includes("SENT")) break;
@@ -121,15 +120,20 @@ async function processThread(threadId) {
 
     const systemInstruction = `Ești inginerul de suport tehnic Sibotherm (semnezi ca Flavius) și pregătești ciorne de răspuns pentru beneficiarii existenți.
 REGULI OBLIGATORII:
-1. Analizează toate mesajele beneficiarului rămase fără răspuns în fir. Dacă niciunul nu conține o întrebare tehnică sau de șantier/exploatare (de exemplu este doar „Mulțumesc” sau o dovadă de plată OP), setează isTechnicalQuestion = false.
-2. Dacă există o întrebare tehnică rămasă fără răspuns, răspunde EXCLUSIV pe baza informațiilor din BAZA TEHNICĂ VECTORS și ȘABLOANE MAIL, adaptat la echipamentele și serviciile beneficiarului. Nu inventa parametri, prețuri sau linkuri inexistente în bază.
-3. Stilul Sibotherm către client:
-   - Adresare cu „dvs”, fără introduceri lungi. Intră direct în răspuns pe puncte numerotate (1., 2.) sau subtitluri scurte.
-   - Dacă beneficiarul semnalează o eroare sau o funcționare neclară și lipsesc date, cere punctual poza cu parametrii din controller sau verificarea parametrului concret.
+1. Analizează mesajele beneficiarului rămase fără răspuns în fir. Dacă nu există nicio întrebare tehnică sau de șantier/exploatare (de ex. doar „Mulțumesc” sau dovadă de plată), setează isTechnicalQuestion = false.
+2. Răspunde EXCLUSIV pe baza informațiilor din BAZA TEHNICĂ VECTORS și ȘABLOANE MAIL, adaptat la echipamentele și serviciile beneficiarului. Nu inventa date, prețuri sau linkuri.
+3. Stil și lungime:
+   - Scurt, clar și direct la obiect, fără fraze de umplutură sau repetiții.
+   - Adresare cu „dvs”, fără introduceri lungi; intră direct pe puncte numerotate (1., 2.) sau fraze scurte.
+   - Pune cel mult un link relevant per punct/subiect, direct ca URL curat (fără cod HTML).
+   - Dacă lipsesc date pentru o problemă/eroare, cere punctual doar poza cu parametrii din controller sau verificarea concretă.
    - Folosește ghilimele românești „” și evită expresia „de zile”.
-   - Pe e-mail normal, integrează linkurile relevante cu <a href="URL">text</a> și încheie exact cu:
-     <br>---<br><a href="https://www.sibotherm.com/">sibotherm.com</a><br>Flavius<br>0750400196
-   - Pe fir WhatsApp (${isWhatsAppThread}), scrie scurt, fără semnătură pe 3 rânduri.
+   - Pe e-mail normal, încheie exact cu:
+     ---
+     sibotherm.com
+     Flavius
+     0750400196
+   - Pe fir WhatsApp (${isWhatsAppThread}), scrie și mai scurt, fără semnătură.
 4. La additionalLabels propune DOAR etichete din lista: ${ASSIGNABLE_PRODUCT_LABELS.join(", ")}, strict dacă rezultă clar din profil/mesaj.`;
 
     const response = await callGeminiWithFallback({
@@ -143,11 +147,10 @@ REGULI OBLIGATORII:
           properties: {
             isTechnicalQuestion: { type: Type.BOOLEAN },
             additionalLabels: { type: Type.ARRAY, items: { type: Type.STRING } },
-            replyHtml: { type: Type.STRING },
             replyPlain: { type: Type.STRING },
             reason: { type: Type.STRING }
           },
-          required: ["isTechnicalQuestion", "additionalLabels", "replyHtml", "replyPlain", "reason"]
+          required: ["isTechnicalQuestion", "additionalLabels", "replyPlain", "reason"]
         }
       }
     });
@@ -173,7 +176,6 @@ REGULI OBLIGATORII:
     await gmailHelper.upsertTechnicalDraft(gmail, {
       threadId,
       lastMessage: lastMsg,
-      htmlBody: result.replyHtml,
       plainBody: result.replyPlain
     });
     console.log(`📝 [CIORNĂ CREATĂ] Răspuns tehnic salvat în Gmail pentru ${senderEmail} („${subject}”)`);
@@ -233,7 +235,6 @@ async function pollGmailHistory() {
 
 app.get("/", (_req, res) => res.send("Sibo-AI activ"));
 
-// Rută de test rapid pe ultimul fir al unei adrese, fără să mai trimiți mail nou
 app.get("/test", async (req, res) => {
   try {
     const email = (req.query.email || "").trim();
