@@ -1,13 +1,11 @@
 const { google } = require("googleapis");
 
 let cachedEntries = [];
-let cachedTemplatesText = "";
-let fullKnowledgeBlock = "";
+let cachedTemplateBlocks = [];
 
 async function refreshKnowledge(auth) {
   const sheets = google.sheets({ version: "v4", auth });
 
-  // 1. Citire Vectors
   const vId = process.env.VECTORS_SHEET_ID;
   const vMeta = await sheets.spreadsheets.get({ spreadsheetId: vId });
   const vTab = vMeta.data.sheets[0].properties.title;
@@ -26,60 +24,71 @@ async function refreshKnowledge(auth) {
       url: (r[11] || "").trim()
     }));
 
-  // 2. Citire toate foile din Șabloane_mail
   const tId = process.env.TEMPLATES_SHEET_ID;
   const tMeta = await sheets.spreadsheets.get({ spreadsheetId: tId });
   const tabNames = tMeta.data.sheets.map(s => s.properties.title);
 
-  const templateSections = [];
+  const blocks = [];
   for (const tab of tabNames) {
     const tRes = await sheets.spreadsheets.values.get({
       spreadsheetId: tId,
       range: `'${tab}'!A1:F200`
     });
-    const tabRows = (tRes.data.values || [])
-      .map(r => r.filter(Boolean).join(" | ").trim())
-      .filter(Boolean);
-    if (tabRows.length) {
-      templateSections.push(`=== FOAIA ȘABLOANE: ${tab} ===\n${tabRows.join("\n---\n")}`);
+    for (const r of tRes.data.values || []) {
+      const line = r.filter(Boolean).join(" | ").trim();
+      if (line) blocks.push({ tab, text: line });
     }
   }
-  cachedTemplatesText = templateSections.join("\n\n");
+  cachedTemplateBlocks = blocks;
 
-  const vectorsFormatted = cachedEntries
-    .map(e => `### ${e.title}${e.url ? ` (URL: ${e.url})` : ""}\n${e.content}`)
-    .join("\n\n");
-
-  fullKnowledgeBlock = `=== BAZA TEHNICĂ VECTORS ===\n${vectorsFormatted}\n\n${cachedTemplatesText}`;
-  console.log(`✅ [CUNOȘTINȚE] ${cachedEntries.length} intrări Vectors și ${tabNames.length} foi Șabloane încărcate (${fullKnowledgeBlock.length} caractere).`);
+  console.log(
+    `✅ [CUNOȘTINȚE] ${cachedEntries.length} articole Vectors și ${cachedTemplateBlocks.length} rânduri Șabloane (${tabNames.length} foi) încărcate.`
+  );
 }
 
-function getKnowledgeForQuery(queryText) {
-  // Dacă încape confortabil în fereastra modelului, trimitem tot blocul (profită de caching-ul de prefix Gemini)
-  if (fullKnowledgeBlock.length <= 900000) return fullKnowledgeBlock;
-
-  const words = (queryText || "")
+function tokenize(text) {
+  return (text || "")
     .toLowerCase()
     .split(/[^\p{L}\p{N}]+/u)
     .filter(w => w.length >= 3);
+}
 
-  const scored = cachedEntries.map(entry => {
-    const hay = `${entry.title} ${entry.content}`.toLowerCase();
-    let score = 0;
+function getKnowledgeForQuery(queryText) {
+  const words = [...new Set(tokenize(queryText))];
+
+  const scoredVectors = cachedEntries.map((entry, idx) => {
+    const titleLow = entry.title.toLowerCase();
+    const contentLow = entry.content.toLowerCase();
+    let score = idx === 0 ? 2 : 0;
     for (const w of words) {
-      if (entry.title.toLowerCase().includes(w)) score += 4;
-      if (hay.includes(w)) score += 1;
+      if (titleLow.includes(w)) score += 5;
+      if (contentLow.includes(w)) score += 1;
     }
     return { entry, score };
   });
 
-  scored.sort((a, b) => b.score - a.score);
-  const topVectors = scored
-    .slice(0, 60)
+  scoredVectors.sort((a, b) => b.score - a.score);
+  const topVectors = scoredVectors
+    .slice(0, 25)
     .map(({ entry }) => `### ${entry.title}${entry.url ? ` (URL: ${entry.url})` : ""}\n${entry.content}`)
     .join("\n\n");
 
-  return `=== BAZA TEHNICĂ VECTORS (SELECȚIE) ===\n${topVectors}\n\n${cachedTemplatesText}`;
+  const scoredTemplates = cachedTemplateBlocks.map(b => {
+    const low = b.text.toLowerCase();
+    let score = 0;
+    for (const w of words) {
+      if (low.includes(w)) score += 2;
+    }
+    return { b, score };
+  });
+
+  scoredTemplates.sort((a, b) => b.score - a.score);
+  const topTemplates = scoredTemplates
+    .slice(0, 40)
+    .map(({ b }) => `[Foaia ${b.tab}] ${b.text}`)
+    .join("\n---\n");
+
+  return `=== BAZA TEHNICĂ VECTORS ===\n${topVectors}\n\n=== ȘABLOANE MAIL ===\n${topTemplates}`;
 }
 
 module.exports = { refreshKnowledge, getKnowledgeForQuery };
