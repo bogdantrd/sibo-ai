@@ -142,7 +142,19 @@ function buildReplySubject(rawSubject = "") {
   return /^re:/i.test(cleaned) ? cleaned : `Re: ${cleaned}`;
 }
 
-async function upsertTechnicalDraft(gmail, { threadId, lastMessage, plainBody }) {
+function formatPlainAsHtml(plainText = "") {
+  const escaped = plainText
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+  const withLinks = escaped.replace(
+    /(https?:\/\/[^\s<]+)/g,
+    '<a href="$1">$1</a>'
+  );
+  return withLinks.replace(/\r?\n/g, "<br>");
+}
+
+async function upsertTechnicalDraft(gmail, { threadId, lastMessage, plainBody, htmlBody = "" }) {
   const headers = lastMessage.payload.headers || [];
   const fromEmail = parseEmailAddress(getHeader(headers, "From"));
   const subject = buildReplySubject(getHeader(headers, "Subject") || "");
@@ -170,19 +182,34 @@ async function upsertTechnicalDraft(gmail, { threadId, lastMessage, plainBody })
     }
   }
 
-  const headerLines = [
+  const finalHtml = htmlBody && htmlBody.trim()
+    ? htmlBody.trim()
+    : formatPlainAsHtml(plainBody);
+
+  const boundary = "SIBO_AI_DRAFT_ALT";
+  const mimeLines = [
     `To: ${fromEmail}`,
     ccUnique.length ? `Cc: ${ccUnique.join(", ")}` : "",
     `Subject: ${subject}`,
     rfcMessageId ? `In-Reply-To: ${rfcMessageId}` : "",
     references ? `References: ${references}` : "",
     "MIME-Version: 1.0",
+    `Content-Type: multipart/alternative; boundary="${boundary}"`,
+    "",
+    `--${boundary}`,
     "Content-Type: text/plain; charset=UTF-8",
     "",
-    plainBody
+    plainBody,
+    "",
+    `--${boundary}`,
+    "Content-Type: text/html; charset=UTF-8",
+    "",
+    `<div style="font-family:'Google Sans',Arial,sans-serif;font-size:10pt;color:#222;">${finalHtml}</div>`,
+    "",
+    `--${boundary}--`
   ].filter(Boolean);
 
-  const raw = Buffer.from(headerLines.join("\r\n"), "utf8")
+  const raw = Buffer.from(mimeLines.join("\r\n"), "utf8")
     .toString("base64")
     .replace(/\+/g, "-")
     .replace(/\//g, "_")
