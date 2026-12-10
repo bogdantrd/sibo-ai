@@ -133,86 +133,27 @@ async function applyLabels(gmail, threadId, labelNames) {
   });
 }
 
-function encodeUtf8Header(text) {
-  return `=?UTF-8?B?${Buffer.from(text, "utf8").toString("base64")}?=`;
-}
-
-async function upsertTechnicalDraft(gmail, { threadId, lastMessage, htmlBody, plainBody }) {
+async function upsertTechnicalDraft(gmail, { threadId, lastMessage, plainBody }) {
   const headers = lastMessage.payload.headers || [];
   const fromEmail = parseEmailAddress(getHeader(headers, "From"));
   const rawSubject = getHeader(headers, "Subject") || "";
   const subject = /^re:/i.test(rawSubject) ? rawSubject : `Re: ${rawSubject}`;
-  const rfcMessageId = getHeader(headers, "Message-ID");
-  const references = [getHeader(headers, "References"), rfcMessageId].filter(Boolean).join(" ");
 
-  const allRecipients = `${getHeader(headers, "To")},${getHeader(headers, "Cc")}`
-    .split(",")
-    .map(parseEmailAddress)
-    .filter(e => e && e.includes("@") && e !== fromEmail && !OWN_DOMAINS.some(d => e.endsWith(d)));
-  const ccUnique = [...new Set(allRecipients)];
+  const ccUnique = [
+    ...new Set(
+      `${getHeader(headers, "To")},${getHeader(headers, "Cc")}`
+        .split(",")
+        .map(parseEmailAddress)
+        .filter(e => e && e.includes("@") && e !== fromEmail && !OWN_DOMAINS.some(d => e.endsWith(d)))
+    )
+  ];
 
-  const markedHtml = `<!-- sibo-ai-draft --><div style="font-family:'Google Sans',Arial,sans-serif;font-size:10pt;color:#222;">${htmlBody}</div>`;
-  const boundary = "SIBO_AI_DRAFT_V1";
-  const mimeLines = [
-    `To: ${fromEmail}`,
-    ccUnique.length ? `Cc: ${ccUnique.join(", ")}` : "",
-    `Subject: ${encodeUtf8Header(subject)}`,
-    rfcMessageId ? `In-Reply-To: ${rfcMessageId}` : "",
-    references ? `References: ${references}` : "",
-    "MIME-Version: 1.0",
-    `Content-Type: multipart/alternative; boundary="${boundary}"`,
-    "",
-    `--${boundary}`,
-    "Content-Type: text/plain; charset=UTF-8",
-    "",
-    plainBody,
-    "",
-    `--${boundary}`,
-    "Content-Type: text/html; charset=UTF-8",
-    "",
-    markedHtml,
-    "",
-    `--${boundary}--`
-  ].filter(line => line !== null);
-
-  const raw = Buffer.from(mimeLines.join("\r\n"), "utf8")
-    .toString("base64")
-    .replace(/\+/g, "-")
-    .replace(/\//g, "_")
-    .replace(/=+$/, "");
-
-  // Șterge doar ciorna anterioară creată tot de Sibo-AI în același fir (nu atinge ciornele colegilor)
+  // Șterge doar ciornele anterioare create tot de Sibo-AI în acest fir
   const draftsList = await gmail.users.drafts.list({ userId: "me" });
   for (const d of draftsList.data.drafts || []) {
     if (d.message?.threadId === threadId) {
       const fullDraft = await gmail.users.drafts.get({ userId: "me", id: d.id, format: "FULL" });
-      const rawDraftText = JSON.stringify(fullDraft.data.message?.payload || "");
-      const decodedCheck = Buffer.from(
-        fullDraft.data.message?.payload?.parts?.[1]?.body?.data || "",
-        "base64"
-      ).toString("utf8");
-      if (decodedCheck.includes("<!-- sibo-ai-draft -->") || rawDraftText.includes("SIBO_AI_DRAFT_V1")) {
+      const bodyText = extractBodyText(fullDraft.data.message?.payload);
+      if (bodyText.includes("0750400196") && bodyText.includes("sibotherm.com")) {
         await gmail.users.drafts.delete({ userId: "me", id: d.id });
       }
-    }
-  }
-
-  await gmail.users.drafts.create({
-    userId: "me",
-    requestBody: { message: { threadId, raw } }
-  });
-}
-
-module.exports = {
-  createClients,
-  syncMetadata,
-  getContactByEmail,
-  getLabelNames,
-  parseEmailAddress,
-  shouldIgnoreSender,
-  extractBodyText,
-  getHeader,
-  findHistoricalLabelsForSender,
-  applyLabels,
-  upsertTechnicalDraft
-};
