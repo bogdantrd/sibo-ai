@@ -137,12 +137,9 @@ async function applyLabels(gmail, threadId, labelNames) {
 }
 
 function buildReplySubject(rawSubject = "") {
-  const cleaned = rawSubject
-    .replace(/\bsibotherm\.com\b/gi, "")
-    .replace(/\s{2,}/g, " ")
-    .trim();
-  if (!cleaned) return "Re:";
-  return /^re:/i.test(cleaned) ? cleaned : `Re: ${cleaned}`;
+  const trimmed = (rawSubject || "").trim();
+  if (!trimmed) return "Re:";
+  return /^re:/i.test(trimmed) ? trimmed : `Re: ${trimmed}`;
 }
 
 function stripMarkdownFences(str = "") {
