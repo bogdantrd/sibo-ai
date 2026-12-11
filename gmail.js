@@ -192,7 +192,6 @@ async function upsertTechnicalDraft(gmail, {
     )
   ];
 
-  // Șterge doar ciornele anterioare create tot de Sibo-AI în acest fir
   const draftsList = await gmail.users.drafts.list({ userId: "me" });
   for (const d of draftsList.data.drafts || []) {
     if (d.message?.threadId === threadId) {
