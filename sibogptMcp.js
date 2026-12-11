@@ -1,157 +1,263 @@
-const MCP_ENDPOINT = process.env.SIBOGPT_MCP_URL || "https://www.sibotherm.com/wp-json/mcp/v1/http";
-const MCP_AUTH_TOKEN = process.env.SIBOGPT_MCP_TOKEN || "";
-const PREFERRED_TOOL = process.env.SIBOGPT_MCP_TOOL || "";
+const DEFAULT_CHAT_URL = 'https://www.sibotherm.com/wp-json/sibotherm/v1/chat';
+const DEFAULT_MCP_URL = 'https://www.sibotherm.com/wp-json/mcp/v1/http';
 
-function buildHeaders() {
+function extractTextFromMcpResult(result) {
+  if (!result) return '';
+  if (typeof result === 'string') return result.trim();
+
+  if (Array.isArray(result.content)) {
+    const parts = result.content
+      .map((item) => {
+        if (!item) return '';
+        if (typeof item === 'string') return item;
+        if (typeof item.text === 'string') return item.text;
+        if (typeof item.content === 'string') return item.content;
+        return '';
+      })
+      .filter(Boolean);
+    if (parts.length > 0) return parts.join('\n').trim();
+  }
+
+  for (const key of ['reply', 'answer', 'text', 'output', 'response', 'message', 'result']) {
+    if (typeof result[key] === 'string' && result[key].trim()) {
+      return result[key].trim();
+    }
+  }
+
+  return '';
+}
+
+function buildAuthHeaders(token) {
   const headers = {
-    "Content-Type": "application/json",
-    Accept: "application/json, text/event-stream"
+    'Content-Type': 'application/json',
+    Accept: 'application/json, text/event-stream',
   };
-  if (MCP_AUTH_TOKEN) {
-    headers.Authorization = `Bearer ${MCP_AUTH_TOKEN}`;
-    headers["X-MCP-Token"] = MCP_AUTH_TOKEN;
-    headers["X-API-Key"] = MCP_AUTH_TOKEN;
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+    headers['x-sibogpt-token'] = token;
   }
   return headers;
 }
 
-async function rpcRequest(method, params = {}, id = 1, sessionId = "") {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 20000);
+async function querySiboGptChatRest({ question, clientProfile = null, botId = 'default' }) {
+  const chatUrl = (process.env.SIBOGPT_CHAT_URL || DEFAULT_CHAT_URL).trim();
+  const token = (process.env.SIBOGPT_CHAT_TOKEN || process.env.SIBOGPT_MCP_TOKEN || '').trim();
+  if (!chatUrl) return null;
 
-  const headers = buildHeaders();
-  if (sessionId) {
-    headers["mcp-session-id"] = sessionId;
-  }
+  const controller = new AbortController();
+  const timeoutMs = Number(process.env.SIBOGPT_MCP_TIMEOUT_MS || 25000);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
-    const res = await fetch(MCP_ENDPOINT, {
-      method: "POST",
-      headers,
+    const res = await fetch(chatUrl, {
+      method: 'POST',
+      headers: buildAuthHeaders(token),
       body: JSON.stringify({
-        jsonrpc: "2.0",
-        id,
-        method,
-        params
+        question,
+        botId,
+        clientProfile,
       }),
-      signal: controller.signal
+      signal: controller.signal,
     });
 
-    const newSessionId = res.headers.get("mcp-session-id") || sessionId;
-    const contentType = res.headers.get("content-type") || "";
-    const rawText = await res.text();
-
     if (!res.ok) {
-      throw new Error(`HTTP ${res.status}: ${rawText.slice(0, 300)}`);
+      const errText = await res.text().catch(() => '');
+      throw new Error(`REST Chat HTTP ${res.status}: ${errText.slice(0, 200)}`);
     }
 
-    let parsed = null;
-    if (contentType.includes("text/event-stream")) {
-      const dataLines = rawText
-        .split(/\r?\n/)
-        .filter(line => line.startsWith("data:"))
-        .map(line => line.replace(/^data:\s*/, "").trim())
-        .filter(Boolean);
-      for (const chunk of dataLines) {
-        try {
-          const obj = JSON.parse(chunk);
-          if (obj.result || obj.error) parsed = obj;
-        } catch (_) {}
-      }
-    } else {
-      parsed = JSON.parse(rawText);
+    const data = await res.json().catch(() => null);
+    const answer = data ? extractTextFromMcpResult(data) : '';
+    if (!answer) {
+      throw new Error('REST Chat a întors răspuns gol.');
     }
 
-    if (parsed?.error) {
-      throw new Error(parsed.error.message || JSON.stringify(parsed.error));
-    }
-
-    return { result: parsed?.result, sessionId: newSessionId };
+    return {
+      answer,
+      source: 'sibogpt-chat',
+      toolName: `rest:${botId}`,
+    };
   } finally {
-    clearTimeout(timeout);
+    clearTimeout(timer);
   }
 }
 
-function extractTextFromToolResult(toolResult) {
-  if (!toolResult) return "";
-  if (typeof toolResult === "string") return toolResult.trim();
-  if (Array.isArray(toolResult.content)) {
-    return toolResult.content
-      .map(item => {
-        if (typeof item === "string") return item;
-        if (item?.text) return item.text;
-        if (item?.uri) return item.uri;
-        return JSON.stringify(item);
-      })
-      .filter(Boolean)
-      .join("\n")
-      .trim();
-  }
-  if (toolResult.text) return String(toolResult.text).trim();
-  return JSON.stringify(toolResult);
-}
-
-async function querySiboGptMcp({ question, clientProfile, subject }) {
-  const { sessionId } = await rpcRequest(
-    "initialize",
-    {
-      protocolVersion: "2024-11-05",
-      capabilities: {},
-      clientInfo: { name: "sibo-ai-gmail", version: "1.0.0" }
-    },
-    1,
-    ""
-  );
-
-  const listRes = await rpcRequest("tools/list", {}, 2, sessionId);
-  const tools = listRes.result?.tools || [];
-  if (!tools.length) {
-    throw new Error("Serverul MCP nu a expus niciun tool.");
-  }
-
-  let selectedTool = null;
-  if (PREFERRED_TOOL) {
-    selectedTool = tools.find(t => t.name === PREFERRED_TOOL) || null;
-  }
-  if (!selectedTool) {
-    selectedTool =
-      tools.find(t => /sibo|ask|query|search|knowledge|rag|chat/i.test(`${t.name} ${t.description || ""}`)) ||
-      tools[0];
-  }
-
-  const promptPayload = `Subiect: ${subject}\nProfil beneficiar: ${clientProfile}\nÎntrebare tehnică: ${question}`;
-  const props = selectedTool.inputSchema?.properties || {};
+function pickToolArguments(tool, question, clientProfile) {
+  const props = tool?.inputSchema?.properties || {};
+  const keys = Object.keys(props);
   const args = {};
 
-  if ("query" in props) args.query = promptPayload;
-  else if ("question" in props) args.question = question;
-  else if ("prompt" in props) args.prompt = promptPayload;
-  else if ("message" in props) args.message = question;
-  else if ("input" in props) args.input = promptPayload;
-  else {
-    const firstKey = Object.keys(props)[0];
-    if (firstKey) args[firstKey] = promptPayload;
-    else args.query = promptPayload;
+  const questionCandidates = ['question', 'query', 'prompt', 'message', 'input', 'text', 'topic', 'search'];
+  const matchedQuestionKey = questionCandidates.find((k) => keys.includes(k));
+  if (matchedQuestionKey) {
+    args[matchedQuestionKey] = question;
+  } else if (keys.length > 0) {
+    args[keys[0]] = question;
+  } else {
+    args.query = question;
   }
 
-  const callRes = await rpcRequest(
-    "tools/call",
-    {
-      name: selectedTool.name,
-      arguments: args
-    },
-    3,
-    sessionId
-  );
-
-  const text = extractTextFromToolResult(callRes.result);
-  if (!text) {
-    throw new Error(`Tool-ul MCP "${selectedTool.name}" a întors răspuns gol.`);
+  if (clientProfile) {
+    const ctxKey = ['context', 'clientProfile', 'profile', 'userContext', 'metadata'].find((k) => keys.includes(k));
+    if (ctxKey) {
+      args[ctxKey] = typeof props[ctxKey]?.type === 'string' && props[ctxKey].type === 'string'
+        ? JSON.stringify(clientProfile)
+        : clientProfile;
+    }
   }
 
-  return text;
+  return args;
+}
+
+function selectBestTool(tools, preferredName = '') {
+  if (!Array.isArray(tools) || tools.length === 0) return null;
+  if (preferredName) {
+    const exact = tools.find((t) => t?.name === preferredName);
+    if (exact) return exact;
+  }
+  const scored = tools
+    .map((tool) => {
+      const name = String(tool?.name || '');
+      const desc = String(tool?.description || '');
+      const hay = `${name} ${desc}`.toLowerCase();
+      let score = 0;
+      if (/sibo|ask|query|knowledge|rag|chat|search|docs|faq|ai/i.test(hay)) score += 10;
+      if (/delete|remove|update|create|write|install|plugin|theme|order|product|user/i.test(name.toLowerCase())) score -= 15;
+      return { tool, score };
+    })
+    .sort((a, b) => b.score - a.score);
+
+  return scored[0]?.score > -10 ? scored[0].tool : null;
+}
+
+async function querySiboGptMcpOnly({ question, clientProfile = null }) {
+  const mcpUrl = (process.env.SIBOGPT_MCP_URL || DEFAULT_MCP_URL).trim();
+  const token = (process.env.SIBOGPT_MCP_TOKEN || '').trim();
+  const preferredTool = (process.env.SIBOGPT_MCP_TOOL || '').trim();
+
+  if (!mcpUrl) {
+    throw new Error('Lipsește SIBOGPT_MCP_URL.');
+  }
+
+  const controller = new AbortController();
+  const timeoutMs = Number(process.env.SIBOGPT_MCP_TIMEOUT_MS || 25000);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  const headers = buildAuthHeaders(token);
+
+  try {
+    const rpc = async (method, params = {}, id = 1) => {
+      const response = await fetch(mcpUrl, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id,
+          method,
+          params,
+        }),
+        signal: controller.signal,
+      });
+
+      const sessionId = response.headers.get('mcp-session-id');
+      if (sessionId) {
+        headers['mcp-session-id'] = sessionId;
+      }
+
+      if (!response.ok) {
+        const bodySnippet = await response.text().catch(() => '');
+        throw new Error(`MCP HTTP ${response.status} (${method}): ${bodySnippet.slice(0, 200)}`);
+      }
+
+      const contentType = response.headers.get('content-type') || '';
+      const rawText = await response.text();
+
+      if (contentType.includes('text/event-stream')) {
+        const lines = rawText.split('\n');
+        for (const line of lines) {
+          if (line.startsWith('data: ')) {
+            const payload = line.slice(6).trim();
+            if (payload && payload !== '[DONE]') {
+              const parsed = JSON.parse(payload);
+              if (parsed.error) {
+                throw new Error(`MCP RPC error (${method}): ${parsed.error.message || JSON.stringify(parsed.error)}`);
+              }
+              if (parsed.result) return parsed.result;
+            }
+          }
+        }
+        throw new Error(`MCP SSE fără rezultat valid pentru ${method}.`);
+      }
+
+      const json = JSON.parse(rawText);
+      if (json.error) {
+        throw new Error(`MCP RPC error (${method}): ${json.error.message || JSON.stringify(json.error)}`);
+      }
+      return json.result;
+    };
+
+    await rpc(
+      'initialize',
+      {
+        protocolVersion: '2024-11-05',
+        capabilities: {},
+        clientInfo: { name: 'sibo-ai', version: '1.0.0' },
+      },
+      1
+    );
+
+    const toolsList = await rpc('tools/list', {}, 2);
+    const tools = Array.isArray(toolsList?.tools) ? toolsList.tools : [];
+    const chosen = selectBestTool(tools, preferredTool);
+
+    if (!chosen) {
+      throw new Error('Nu s-a găsit un tool MCP potrivit pentru întrebări tehnice.');
+    }
+
+    const toolArgs = pickToolArguments(chosen, question, clientProfile);
+    const callResult = await rpc(
+      'tools/call',
+      {
+        name: chosen.name,
+        arguments: toolArgs,
+      },
+      3
+    );
+
+    const answer = extractTextFromMcpResult(callResult);
+    if (!answer) {
+      throw new Error(`Tool-ul MCP "${chosen.name}" a întors conținut gol.`);
+    }
+
+    return {
+      answer,
+      source: 'sibogpt-mcp',
+      toolName: chosen.name,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function querySiboGptMcp({ question, clientProfile = null }) {
+  try {
+    return await querySiboGptChatRest({
+      question,
+      clientProfile,
+      botId: (process.env.SIBOGPT_BOT_ID || 'default').trim(),
+    });
+  } catch (chatErr) {
+    try {
+      return await querySiboGptMcpOnly({ question, clientProfile });
+    } catch (mcpErr) {
+      const combined = new Error(`${chatErr.message} | ${mcpErr.message}`);
+      combined.cause = { chatErr, mcpErr };
+      throw combined;
+    }
+  }
 }
 
 module.exports = {
-  querySiboGptMcp
+  querySiboGptMcp,
+  querySiboGptChatRest,
+  querySiboGptMcpOnly,
 };
