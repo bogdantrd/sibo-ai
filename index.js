@@ -11,6 +11,7 @@ const {
   describeClientProfile
 } = require("./labels");
 const { refreshKnowledge, getKnowledgeForQuery } = require("./knowledge");
+const { querySiboGptMcp } = require("./sibogptMcp");
 const gmailHelper = require("./gmail");
 
 const app = express();
@@ -114,21 +115,36 @@ async function processThread(threadId) {
 
     const isWhatsAppThread = subject.includes("WhatsApp");
     const clientProfile = describeClientProfile(contactName, [...allClientLabels]);
-    const knowledgeContext = getKnowledgeForQuery(`${subject}\n${unansweredCombined}`);
+    const rawQuestion = `${subject}\n${unansweredCombined}`.trim();
+
+    let mcpAnswer = "";
+    try {
+      mcpAnswer = await querySiboGptMcp({
+        question: unansweredCombined || subject,
+        clientProfile,
+        subject
+      });
+      console.log(`🔌 [MCP] Răspuns primit de la SiboGPT.`);
+    } catch (mcpErr) {
+      console.warn(`⚠️ [MCP] Fallback la cunoștințele locale (${mcpErr.message})`);
+    }
+
+    const knowledgeContext = mcpAnswer
+      ? `RĂSPUNS TEHNIC DIN SIBOGPT (MCP):\n${mcpAnswer}`
+      : getKnowledgeForQuery(rawQuestion);
 
     console.log(`🧠 [GEMINI] Generez răspunsul tehnic pentru ${senderEmail}...`);
 
     const systemInstruction = `Ești inginerul de suport tehnic Sibotherm (semnezi ca Flavius) și pregătești ciorne de răspuns pentru beneficiarii existenți.
 REGULI OBLIGATORII:
 1. Analizează mesajele beneficiarului rămase fără răspuns în fir. Dacă nu există nicio întrebare tehnică sau de șantier/exploatare (de ex. doar „Mulțumesc” sau dovadă de plată), setează isTechnicalQuestion = false.
-2. Răspunde EXCLUSIV pe baza informațiilor din BAZA TEHNICĂ VECTORS și ȘABLOANE MAIL, adaptat la echipamentele și serviciile beneficiarului. Nu inventa date, prețuri sau linkuri.
+2. Răspunde EXCLUSIV pe baza informațiilor din RĂSPUNS TEHNIC DIN SIBOGPT (MCP) / BAZA TEHNICĂ VECTORS și ȘABLOANE MAIL, adaptat la echipamentele și serviciile beneficiarului. Nu inventa date, prețuri sau linkuri.
 3. Stil și lungime:
    - Scurt, clar și direct la obiect, fără fraze de umplutură sau repetiții.
-   - Adresare cu „dvs”, fără introduceri lungi; intră direct pe puncte numerotate (1., 2.) sau fraze scurte.
+   - Adresare politicoasă și respectuoasă exclusiv cu „dvs” (niciodată la pertu / „tu”), fără introduceri lungi; intră direct pe puncte numerotate (1., 2.) sau fraze scurte.
+   - Nu cere niciodată beneficiarului date sau măsurători care se regăsesc în proiectul întocmit de noi (lungimi de țeavă, trasee, volume, pași, debite). Oferă direct informația tehnică din documente și precizează că verificarea exactă se raportează la proiectul întocmit sau la verificarea din teren.
    - Pune cel mult un link relevant per punct/subiect. În replyHtml, folosește hyperlink scurt și descriptiv (<a href="URL_EXACT">Text scurt</a>), fără a afișa URL-ul brut lung. În replyPlain, păstrează URL-ul curat.
-   - Nu cere niciodată beneficiarului date sau măsurători care se regăsesc în proiectul întocmit de noi (lungimi de țeavă, trasee, volume, pași, debite). Oferă direct informația tehnică din documente (ex. produsul/concentrația de antigel, reperele orientative) și precizează că verificarea exactă se raportează la proiectul întocmit sau la verificarea din teren, fără a-l pune pe client să caute sau să calculeze în locul nostru.   
    - Folosește ghilimele românești „” și evită expresia „de zile”.
-   - Când în contextul recuperat există un link relevant pentru subiect, dosar sau secțiune (de exemplu „Utile 2 (Termice • IPAT)” sau un articol/ghid), include-l obligatoriu: în replyHtml pune-l sub formă de hyperlink scurt (<a href="URL_EXACT">Text scurt</a>), iar în replyPlain pune URL-ul curat. Nu inventa niciodată URL-uri care nu apar în context.
    - Dacă apar nemulțumiri sau acuze privind partea financiară, calitatea proiectelor, lucrărilor ori ce nu s-a executat/verificat pe șantier: păstrează un ton calm, politicos și echilibrat (fără defensivă sau polemică), raportează-te la datele tehnice/proiect, „Vom remedia greșeala”.
    - Pe e-mail normal, încheie exact cu:
      ---
@@ -163,110 +179,4 @@ REGULI OBLIGATORII:
     const validExtra = (result.additionalLabels || []).filter(l =>
       ASSIGNABLE_PRODUCT_LABELS.includes(l)
     );
-    const labelsToEnsure = [...new Set([...allClientLabels, ...validExtra])].filter(
-      l => !threadLabelSet.has(l)
-    );
-    if (labelsToEnsure.length) {
-      await gmailHelper.applyLabels(gmail, threadId, labelsToEnsure);
-      console.log(`🏷️ [ETICHETE] Aplicat pe firul ${senderEmail}: ${labelsToEnsure.join(", ")}`);
-    }
-
-    if (!result.isTechnicalQuestion) {
-      console.log(`ℹ️ [FĂRĂ CIORNĂ TEHNICĂ] ${senderEmail}: ${result.reason}`);
-      return { status: "not_technical", reason: result.reason };
-    }
-
-    await gmailHelper.upsertTechnicalDraft(gmail, {
-      threadId,
-      lastMessage: lastMsg,
-      plainBody: result.replyPlain,
-      htmlBody: isWhatsAppThread ? "" : result.replyHtml,
-      includeSignature: !isWhatsAppThread
-    });
-    console.log(`📝 [CIORNĂ CREATĂ] Răspuns tehnic salvat în Gmail pentru ${senderEmail} („${subject}”)`);
-    return { status: "draft_created", subject };
-  } catch (err) {
-    console.error(`❌ [EROARE FIR]:`, err.message);
-    return { status: "error", error: err.message };
-  }
-}
-
-async function pollGmailHistory() {
-  if (isPolling || !lastHistoryId) return;
-  isPolling = true;
-  try {
-    const res = await gmail.users.history.list({
-      userId: "me",
-      startHistoryId: lastHistoryId,
-      historyTypes: ["messageAdded"]
-    });
-
-    for (const h of res.data.history || []) {
-      for (const item of h.messagesAdded || []) {
-        const msg = item.message;
-        if (!msg || processedMessages.has(msg.id)) continue;
-        processedMessages.add(msg.id);
-        if (processedMessages.size > 1500) {
-          processedMessages.delete(processedMessages.values().next().value);
-        }
-
-        if ((msg.labelIds || []).includes("SENT") || (msg.labelIds || []).includes("DRAFT")) continue;
-
-        const delayMs = 15000;
-        console.log(`📩 [DETECTAT] Mesaj nou intrat în Gmail, procesez în 15s...`);
-        if (pendingThreads.has(msg.threadId)) clearTimeout(pendingThreads.get(msg.threadId));
-        pendingThreads.set(
-          msg.threadId,
-          setTimeout(() => {
-            pendingThreads.delete(msg.threadId);
-            processThread(msg.threadId);
-          }, delayMs)
-        );
-      }
-    }
-
-    if (res.data.historyId) lastHistoryId = res.data.historyId;
-  } catch (err) {
-    if (err.message?.includes("History not found") || err.code === 404) {
-      const profile = await gmail.users.getProfile({ userId: "me" });
-      lastHistoryId = profile.data.historyId;
-    } else {
-      console.error("⚠️ [EROARE RADAR]:", err.message);
-    }
-  } finally {
-    isPolling = false;
-  }
-}
-
-app.get("/", (_req, res) => res.send("Sibo-AI activ"));
-
-app.get("/test", async (req, res) => {
-  try {
-    const email = (req.query.email || "").trim();
-    if (!email) return res.status(400).send("Adaugă ?email=adresa@exemplu.com");
-    const list = await gmail.users.threads.list({
-      userId: "me",
-      q: `from:${email} -subject:SMSForwarder`,
-      maxResults: 1
-    });
-    const threadId = list.data.threads?.[0]?.id;
-    if (!threadId) return res.status(404).send(`Nu am găsit fir de la ${email}`);
-    const outcome = await processThread(threadId);
-    res.json(outcome);
-  } catch (e) {
-    res.status(500).json({ error: e.message });
-  }
-});
-
-const PORT = process.env.PORT || 10000;
-app.listen(PORT, async () => {
-  console.log(`🚀 Sibo-AI pornit pe portul ${PORT}`);
-  const profile = await gmail.users.getProfile({ userId: "me" });
-  lastHistoryId = profile.data.historyId;
-  await gmailHelper.syncMetadata(oAuth2Client);
-  await refreshKnowledge(oAuth2Client);
-
-  setInterval(pollGmailHistory, 15000);
-  setInterval(() => gmailHelper.syncMetadata(oAuth2Client), 1800000);
-  setInterval(() => refreshKnowledge(oAuth2Client), 1800000);
-});
+    const labelsToEnsure = [...new Set([...allClientLabels, ...validExtra])].
