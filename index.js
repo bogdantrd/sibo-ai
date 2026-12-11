@@ -44,7 +44,7 @@ function normalizeSiboGptResult(raw) {
   };
 }
 
-function escapeHtml(text = "") {
+function escapeHtmlTextOnly(text = "") {
   return String(text)
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
@@ -52,27 +52,70 @@ function escapeHtml(text = "") {
     .replace(/"/g, "&quot;");
 }
 
-function linkifyHtmlText(escapedText = "") {
-  return String(escapedText).replace(
+function formatHtmlPreservingAnchors(text = "") {
+  // Extragem temporar tagurile <a href="...">...</a> valide ca să nu le escapăm sau dublăm
+  const anchors = [];
+  const withPlaceholders = String(text).replace(
+    /<a\s+[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi,
+    (_match, href, label) => {
+      const idx = anchors.length;
+      const safeHref = String(href).trim();
+      const safeLabel = escapeHtmlTextOnly(stripTagsToPlain(label));
+      anchors.push(`<a href="${safeHref}">${safeLabel || safeHref}</a>`);
+      return `@@ANCHOR_${idx}@@`;
+    }
+  );
+
+  let html = escapeHtmlTextOnly(withPlaceholders);
+
+  // Transformăm URL-urile brute care nu sunt deja în tag <a>
+  html = html.replace(
     /(https?:\/\/[^\s<]+)/gi,
     (url) => `<a href="${url}">${url}</a>`
   );
+
+  // Punem la loc linkurile ancoră curate
+  html = html.replace(/@@ANCHOR_(\d+)@@/g, (_m, idx) => anchors[Number(idx)] || "");
+
+  return html;
+}
+
+function stripTagsToPlain(text = "") {
+  return String(text || "")
+    .replace(/<a\s+[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi, (_m, href, label) => {
+      const cleanLabel = String(label).replace(/<[^>]+>/g, "").trim();
+      return cleanLabel ? `${cleanLabel} (${String(href).trim()})` : String(href).trim();
+    })
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/(p|div|li|tr|h[1-6])>/gi, "\n")
+    .replace(/<[^>]+>/g, "")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'");
 }
 
 function buildDirectCopyPasteBodies(siboText, isWhatsAppThread) {
-  let plain = String(siboText || "")
+  let raw = String(siboText || "")
     .replace(/\r\n/g, "\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
 
-  if (!plain) {
+  if (!raw) {
     return { replyPlain: "", replyHtml: "" };
   }
+
+  let plain = stripTagsToPlain(raw)
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
 
   if (!isWhatsAppThread) {
     const hasSig = /sibotherm\.com/i.test(plain) && /0750400196/.test(plain);
     if (!hasSig) {
       plain = `${plain}${EMAIL_SIGNATURE}`;
+      raw = `${raw}${EMAIL_SIGNATURE}`;
     }
   }
 
@@ -80,20 +123,14 @@ function buildDirectCopyPasteBodies(siboText, isWhatsAppThread) {
     return { replyPlain: plain, replyHtml: "" };
   }
 
-  const paragraphs = plain
-    .split(/\n{2,}/)
-    .map((block) => {
-      const lines = block
-        .split("\n")
-        .map((line) => linkifyHtmlText(escapeHtml(line)))
-        .join("<br>");
-      return `<p>${lines}</p>`;
-    })
-    .join("\n");
+  const lines = raw
+    .split("\n")
+    .map((line) => formatHtmlPreservingAnchors(line))
+    .join("<br>\n");
 
   return {
     replyPlain: plain,
-    replyHtml: paragraphs,
+    replyHtml: `<div>${lines}</div>`,
   };
 }
 
