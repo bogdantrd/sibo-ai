@@ -99,9 +99,10 @@ function pickToolArguments(tool, question, clientProfile) {
   if (clientProfile) {
     const ctxKey = ['context', 'clientProfile', 'profile', 'userContext', 'metadata'].find((k) => keys.includes(k));
     if (ctxKey) {
-      args[ctxKey] = typeof props[ctxKey]?.type === 'string' && props[ctxKey].type === 'string'
-        ? JSON.stringify(clientProfile)
-        : clientProfile;
+      args[ctxKey] =
+        typeof props[ctxKey]?.type === 'string' && props[ctxKey].type === 'string'
+          ? JSON.stringify(clientProfile)
+          : clientProfile;
     }
   }
 
@@ -121,7 +122,9 @@ function selectBestTool(tools, preferredName = '') {
       const hay = `${name} ${desc}`.toLowerCase();
       let score = 0;
       if (/sibo|ask|query|knowledge|rag|chat|search|docs|faq|ai/i.test(hay)) score += 10;
-      if (/delete|remove|update|create|write|install|plugin|theme|order|product|user/i.test(name.toLowerCase())) score -= 15;
+      if (/delete|remove|update|create|write|install|plugin|theme|order|product|user/i.test(name.toLowerCase())) {
+        score -= 15;
+      }
       return { tool, score };
     })
     .sort((a, b) => b.score - a.score);
