@@ -14,6 +14,9 @@ const IGNORED_SENDERS = [
   "@gw-world.com"
 ];
 
+const SIGNATURE_PLAIN = "---\nsibotherm.com\nFlavius\n0750400196";
+const SIGNATURE_HTML = '<br>---<br><a href="https://www.sibotherm.com/">sibotherm.com</a><br>Flavius<br>0750400196';
+
 let labelNameToId = new Map();
 let labelIdToName = new Map();
 let emailToContactName = new Map();
@@ -142,6 +145,13 @@ function buildReplySubject(rawSubject = "") {
   return /^re:/i.test(cleaned) ? cleaned : `Re: ${cleaned}`;
 }
 
+function stripMarkdownFences(str = "") {
+  return str
+    .replace(/^```(?:html|text|plain)?\s*\r?\n?/i, "")
+    .replace(/\r?\n?```\s*$/i, "")
+    .trim();
+}
+
 function formatPlainAsHtml(plainText = "") {
   const escaped = plainText
     .replace(/&/g, "&amp;")
@@ -154,7 +164,22 @@ function formatPlainAsHtml(plainText = "") {
   return withLinks.replace(/\r?\n/g, "<br>");
 }
 
-async function upsertTechnicalDraft(gmail, { threadId, lastMessage, plainBody, htmlBody = "" }) {
+function ensureSignature(text, signature, isHtml = false) {
+  const cleaned = (text || "").trim();
+  if (!cleaned) return signature;
+  if (cleaned.includes("0750400196") || cleaned.includes("sibotherm.com")) {
+    return cleaned;
+  }
+  return isHtml ? `${cleaned}<br>${signature}` : `${cleaned}\n\n${signature}`;
+}
+
+async function upsertTechnicalDraft(gmail, {
+  threadId,
+  lastMessage,
+  plainBody = "",
+  htmlBody = "",
+  includeSignature = true
+}) {
   const headers = lastMessage.payload.headers || [];
   const fromEmail = parseEmailAddress(getHeader(headers, "From"));
   const subject = buildReplySubject(getHeader(headers, "Subject") || "");
@@ -182,34 +207,51 @@ async function upsertTechnicalDraft(gmail, { threadId, lastMessage, plainBody, h
     }
   }
 
-  const finalHtml = htmlBody && htmlBody.trim()
-    ? htmlBody.trim()
-    : formatPlainAsHtml(plainBody);
+  let cleanPlain = stripMarkdownFences(plainBody);
+  if (!cleanPlain) {
+    cleanPlain = "Revenim cu verificarea tehnică.";
+  }
+  if (includeSignature) {
+    cleanPlain = ensureSignature(cleanPlain, SIGNATURE_PLAIN, false);
+  }
+
+  let rawHtmlInner = stripMarkdownFences(htmlBody);
+  if (!rawHtmlInner) {
+    rawHtmlInner = formatPlainAsHtml(cleanPlain);
+  } else if (includeSignature && !rawHtmlInner.includes("0750400196") && !rawHtmlInner.includes("sibotherm.com")) {
+    rawHtmlInner = `${rawHtmlInner}${SIGNATURE_HTML}`;
+  }
+
+  const normalizedPlain = cleanPlain.replace(/\r?\n/g, "\r\n");
+  const normalizedHtml = `<div style="font-family:'Google Sans',Arial,sans-serif;font-size:10pt;color:#222;">${rawHtmlInner.replace(/\r?\n/g, "")}</div>`;
 
   const boundary = "SIBO_AI_DRAFT_ALT";
-  const mimeLines = [
+  const headerLines = [
     `To: ${fromEmail}`,
     ccUnique.length ? `Cc: ${ccUnique.join(", ")}` : "",
     `Subject: ${subject}`,
     rfcMessageId ? `In-Reply-To: ${rfcMessageId}` : "",
     references ? `References: ${references}` : "",
     "MIME-Version: 1.0",
-    `Content-Type: multipart/alternative; boundary="${boundary}"`,
+    `Content-Type: multipart/alternative; boundary="${boundary}"`
+  ].filter(Boolean);
+
+  const mimeMessage = [
+    headerLines.join("\r\n"),
     "",
     `--${boundary}`,
     "Content-Type: text/plain; charset=UTF-8",
     "",
-    plainBody,
-    "",
+    normalizedPlain,
     `--${boundary}`,
     "Content-Type: text/html; charset=UTF-8",
     "",
-    `<div style="font-family:'Google Sans',Arial,sans-serif;font-size:10pt;color:#222;">${finalHtml}</div>`,
-    "",
-    `--${boundary}--`
-  ].filter(Boolean);
+    normalizedHtml,
+    `--${boundary}--`,
+    ""
+  ].join("\r\n");
 
-  const raw = Buffer.from(mimeLines.join("\r\n"), "utf8")
+  const raw = Buffer.from(mimeMessage, "utf8")
     .toString("base64")
     .replace(/\+/g, "-")
     .replace(/\//g, "_")
