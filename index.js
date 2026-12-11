@@ -179,4 +179,110 @@ REGULI OBLIGATORII:
     const validExtra = (result.additionalLabels || []).filter(l =>
       ASSIGNABLE_PRODUCT_LABELS.includes(l)
     );
-    const labelsToEnsure = [...new Set([...allClientLabels, ...validExtra])].
+    const labelsToEnsure = [...new Set([...allClientLabels, ...validExtra])].filter(
+      l => !threadLabelSet.has(l)
+    );
+    if (labelsToEnsure.length) {
+      await gmailHelper.applyLabels(gmail, threadId, labelsToEnsure);
+      console.log(`🏷️ [ETICHETE] Aplicat pe firul ${senderEmail}: ${labelsToEnsure.join(", ")}`);
+    }
+
+    if (!result.isTechnicalQuestion) {
+      console.log(`ℹ️ [FĂRĂ CIORNĂ TEHNICĂ] ${senderEmail}: ${result.reason}`);
+      return { status: "not_technical", reason: result.reason };
+    }
+
+    await gmailHelper.upsertTechnicalDraft(gmail, {
+      threadId,
+      lastMessage: lastMsg,
+      plainBody: result.replyPlain,
+      htmlBody: isWhatsAppThread ? "" : result.replyHtml,
+      includeSignature: !isWhatsAppThread
+    });
+    console.log(`📝 [CIORNĂ CREATĂ] Răspuns tehnic salvat în Gmail pentru ${senderEmail} („${subject}”)`);
+    return { status: "draft_created", subject };
+  } catch (err) {
+    console.error(`❌ [EROARE FIR]:`, err.message);
+    return { status: "error", error: err.message };
+  }
+}
+
+async function pollGmailHistory() {
+  if (isPolling || !lastHistoryId) return;
+  isPolling = true;
+  try {
+    const res = await gmail.users.history.list({
+      userId: "me",
+      startHistoryId: lastHistoryId,
+      historyTypes: ["messageAdded"]
+    });
+
+    for (const h of res.data.history || []) {
+      for (const item of h.messagesAdded || []) {
+        const msg = item.message;
+        if (!msg || processedMessages.has(msg.id)) continue;
+        processedMessages.add(msg.id);
+        if (processedMessages.size > 1500) {
+          processedMessages.delete(processedMessages.values().next().value);
+        }
+
+        if ((msg.labelIds || []).includes("SENT") || (msg.labelIds || []).includes("DRAFT")) continue;
+
+        const delayMs = 15000;
+        console.log(`📩 [DETECTAT] Mesaj nou intrat în Gmail, procesez în 15s...`);
+        if (pendingThreads.has(msg.threadId)) clearTimeout(pendingThreads.get(msg.threadId));
+        pendingThreads.set(
+          msg.threadId,
+          setTimeout(() => {
+            pendingThreads.delete(msg.threadId);
+            processThread(msg.threadId);
+          }, delayMs)
+        );
+      }
+    }
+
+    if (res.data.historyId) lastHistoryId = res.data.historyId;
+  } catch (err) {
+    if (err.message?.includes("History not found") || err.code === 404) {
+      const profile = await gmail.users.getProfile({ userId: "me" });
+      lastHistoryId = profile.data.historyId;
+    } else {
+      console.error("⚠️ [EROARE RADAR]:", err.message);
+    }
+  } finally {
+    isPolling = false;
+  }
+}
+
+app.get("/", (_req, res) => res.send("Sibo-AI activ"));
+
+app.get("/test", async (req, res) => {
+  try {
+    const email = (req.query.email || "").trim();
+    if (!email) return res.status(400).send("Adaugă ?email=adresa@exemplu.com");
+    const list = await gmail.users.threads.list({
+      userId: "me",
+      q: `from:${email} -subject:SMSForwarder`,
+      maxResults: 1
+    });
+    const threadId = list.data.threads?.[0]?.id;
+    if (!threadId) return res.status(404).send(`Nu am găsit fir de la ${email}`);
+    const outcome = await processThread(threadId);
+    res.json(outcome);
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+const PORT = process.env.PORT || 10000;
+app.listen(PORT, async () => {
+  console.log(`🚀 Sibo-AI pornit pe portul ${PORT}`);
+  const profile = await gmail.users.getProfile({ userId: "me" });
+  lastHistoryId = profile.data.historyId;
+  await gmailHelper.syncMetadata(oAuth2Client);
+  await refreshKnowledge(oAuth2Client);
+
+  setInterval(pollGmailHistory, 15000);
+  setInterval(() => gmailHelper.syncMetadata(oAuth2Client), 1800000);
+  setInterval(() => refreshKnowledge(oAuth2Client), 1800000);
+});
