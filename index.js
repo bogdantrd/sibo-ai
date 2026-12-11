@@ -53,7 +53,6 @@ function escapeHtmlTextOnly(text = "") {
 }
 
 function formatHtmlPreservingAnchors(text = "") {
-  // Extragem temporar tagurile <a href="...">...</a> valide ca să nu le escapăm sau dublăm
   const anchors = [];
   const withPlaceholders = String(text).replace(
     /<a\s+[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi,
@@ -68,13 +67,11 @@ function formatHtmlPreservingAnchors(text = "") {
 
   let html = escapeHtmlTextOnly(withPlaceholders);
 
-  // Transformăm URL-urile brute care nu sunt deja în tag <a>
   html = html.replace(
     /(https?:\/\/[^\s<]+)/gi,
     (url) => `<a href="${url}">${url}</a>`
   );
 
-  // Punem la loc linkurile ancoră curate
   html = html.replace(/@@ANCHOR_(\d+)@@/g, (_m, idx) => anchors[Number(idx)] || "");
 
   return html;
@@ -258,7 +255,7 @@ REGULI OBLIGATORII:
 2. Răspunde EXCLUSIV pe baza informațiilor din BAZA TEHNICĂ VECTORS și ȘABLOANE MAIL, adaptat la echipamentele și serviciile beneficiarului. Nu inventa date, prețuri sau linkuri.
 3. Stil și lungime:
   - Scurt, clar și direct la obiect, fără fraze de umplutură sau repetiții.
-  - Adresare politicoasă și respectuoasă exclusiv cu „dvs” (niciodată la pertu / „tu”), fără introduceri lungi; intră direct pe puncte numerotate (1., 2.) sau fraze scurte.
+  - Adresare politicoasă și respectuoasă OBLIGATORIU exclusiv cu „dvs.” (niciodată la pertu / „tu”), fără introduceri lungi; intră direct pe puncte numerotate (1., 2.) sau fraze scurte.
   - Nu cere niciodată beneficiarului date sau măsurători care se regăsesc în proiectul întocmit de noi (lungimi de țeavă, trasee, volume, pași, debite). Oferă direct informația tehnică din documente și precizează că verificarea exactă se raportează la proiectul întocmit sau la verificarea din teren.
   - Pune cel mult un link relevant per punct/subiect. În replyHtml, folosește hyperlink scurt și descriptiv (<a href="URL_EXACT">Text scurt</a>), fără a afișa URL-ul brut lung. În replyPlain, păstrează URL-ul curat.
   - Folosește ghilimele românești „” și evită expresia „de zile”.
