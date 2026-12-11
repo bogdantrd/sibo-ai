@@ -175,17 +175,13 @@ REGULI OBLIGATORII:
       return { status: "not_technical", reason: result.reason };
     }
 
-    await gmailHelper.upsertTechnicalDraft(gmail, {
+await gmailHelper.upsertTechnicalDraft(gmail, {
       threadId,
       lastMessage: lastMsg,
       plainBody: result.replyPlain,
-      htmlBody: isWhatsAppThread ? "" : result.replyHtml
+      htmlBody: isWhatsAppThread ? "" : result.replyHtml,
+      includeSignature: !isWhatsAppThread
     });
-    console.log(`📝 [CIORNĂ CREATĂ] Răspuns tehnic salvat în Gmail pentru ${senderEmail} („${subject}”)`);
-    return { status: "draft_created", subject };
-  } catch (err) {
-    console.error(`❌ [EROARE FIR]:`, err.message);
-    return { status: "error", error: err.message };
   }
 }
 
