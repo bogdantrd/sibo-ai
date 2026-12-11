@@ -9,6 +9,8 @@ function buildHeaders() {
   };
   if (MCP_AUTH_TOKEN) {
     headers.Authorization = `Bearer ${MCP_AUTH_TOKEN}`;
+    headers["X-MCP-Token"] = MCP_AUTH_TOKEN;
+    headers["X-API-Key"] = MCP_AUTH_TOKEN;
   }
   return headers;
 }
