@@ -31,6 +31,8 @@ const processedMessages = new Set();
 const pendingThreads = new Map();
 
 const EMAIL_SIGNATURE = "\n\n---\nsibotherm.com\nFlavius\n0750400196";
+const NON_ELIGIBLE_PROSPECT_REPLY = "Nu putem onora cererea dvs.";
+const NON_CLIENT_LABEL = "Nu•client";
 
 function normalizeSiboGptResult(raw) {
   if (!raw) return { answer: "", source: "", toolName: "" };
@@ -60,8 +62,7 @@ function formatHtmlPreservingAnchors(text = "") {
       const idx = anchors.length;
       const safeHref = String(href).trim();
       const safeLabel = escapeHtmlTextOnly(stripTagsToPlain(label));
-      anchors.push(`<a href="${safeHref}">${safeLabel || safeHref}</a>`);
-      return `@@ANCHOR_${idx}@@`;
+      anchors.push(`<a href="${safeHref}">${safeLabel \vert{}\vert{} safeHref}</a>`); return `@@ANCHOR_${idx}@@`;
     }
   );
 
@@ -127,8 +128,41 @@ function buildDirectCopyPasteBodies(siboText, isWhatsAppThread) {
 
   return {
     replyPlain: plain,
-    replyHtml: `<div>${lines}</div>`,
-  };
+    replyHtml: `<div>${lines}</div>`, }; }  function isPriceOrLogisticsProspectQuestion(text = "") { const normalized = String(text) .toLowerCase() .normalize("NFD") .replace(/[\u0300-\u036f]/g, "");  const keywords = [ /\bpret\b/, /\bcost\b/, /\bcat costa\b/, /\btarif\b/, /\boferta\b/, /\bpreda\b/, /\bpredare\b/, /\bproiect\b/, /\bproiecte\b/, /\bis\b/, /\bit\b/, /\bpdc\b/, /\bb-pdc\b/, /\bctgaz\b/, /\bincalzire in pereti\b/, /\bpereti\b/, /\btavan\b/, /\bventilari\b/, /\bventilatie\b/, /\bdisponibilitate\b/, /\bincepeti\b/, /\bincepem\b/, /\btermen\b/, /\bprocedura\b/, /\bprimul pas\b/, /\bplatesc\b/, /\bplata\b/, /\bachit\b/, /\bfactura\b/ ];  return keywords.some((rx) => rx.test(normalized)); }  function hasAnyQuestionOrRequest(text = "") { const cleaned = String(text \vert{}\vert{} "").trim(); if (!cleaned) return false; if (cleaned.includes("?")) return true; return cleaned.replace(/\s+/g, " ").length >= 12; }  async function handleNonBeneficiaryThread({ threadId, lastMsg, senderEmail, subject, unansweredCombined, isWhatsAppThread, threadLabelSet }) { const combinedInput = `${subject}\n${unansweredCombined}`.trim();  if (!hasAnyQuestionOrRequest(combinedInput)) { console.log(`ℹ️ [PROSPECT FĂRĂ ÎNTREBARE] ${senderEmail}: mesaj fără solicitare/întrebare.`);
+    return { status: "prospect_no_question" };
+  }
+
+  if (isPriceOrLogisticsProspectQuestion(combinedInput)) {
+    console.log(`💼 [PROSPECT PREȚ/LOGISTICĂ] Trimit întrebarea către SiboGPT pentru ${senderEmail}...`);
+    try {
+      const rawSibo = await querySiboGptMcp({
+        question: unansweredCombined || subject,
+        clientProfile: "Potențial client nou (întrebări strict despre preț, servicii/tipuri de proiecte, disponibilitate, procedură și plată).",
+        subject
+      });
+      const siboData = normalizeSiboGptResult(rawSibo);
+      if (siboData.answer) {
+        const bodies = buildDirectCopyPasteBodies(siboData.answer, isWhatsAppThread);
+        await gmailHelper.upsertTechnicalDraft(gmail, {
+          threadId,
+          lastMessage: lastMsg,
+          plainBody: bodies.replyPlain,
+          htmlBody: isWhatsAppThread ? "" : bodies.replyHtml,
+          includeSignature: !isWhatsAppThread
+        });
+        console.log(`📝 [CIORNĂ PROSPECT SIBOGPT] Salvată în Gmail pentru ${senderEmail} („${subject}”)`);
+        return { status: "prospect_draft_sibogpt", subject };
+      }
+    } catch (err) {
+      console.warn(`⚠️ [PROSPECT SIBOGPT] Eroare la apelul SiboGPT: ${err.message}`);
+    }
+  }
+
+  console.log(`🚫 [PROSPECT TEHNIC/PROIECTARE] Generez răspuns standard pentru ${senderEmail}.`); const bodies = buildDirectCopyPasteBodies(NON_ELIGIBLE_PROSPECT_REPLY, isWhatsAppThread); await gmailHelper.upsertTechnicalDraft(gmail, { threadId, lastMessage: lastMsg, plainBody: bodies.replyPlain, htmlBody: isWhatsAppThread ? "" : bodies.replyHtml, includeSignature: !isWhatsAppThread });  if (!threadLabelSet \vert{}\vert{} !threadLabelSet.has(NON_CLIENT_LABEL)) { await gmailHelper.applyLabels(gmail, threadId, [NON_CLIENT_LABEL]); console.log(`🏷️ [ETICHETĂ] Aplicat „${NON_CLIENT_LABEL}” pe firul ${senderEmail}`);
+  }
+
+  console.log(`📝 [CIORNĂ PROSPECT REFUZ] Salvată în Gmail pentru ${senderEmail} („${subject}”)`);
+  return { status: "prospect_not_eligible", subject };
 }
 
 async function callGeminiWithFallback(params) {
@@ -175,6 +209,14 @@ async function processThread(threadId) {
       return { status: "skipped_label" };
     }
 
+    const unansweredTexts = [];
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if ((messages[i].labelIds || []).includes("SENT")) break;
+      unansweredTexts.unshift(gmailHelper.extractBodyText(messages[i].payload).trim());
+    }
+    const unansweredCombined = unansweredTexts.filter(Boolean).join("\n\n");
+    const isWhatsAppThread = subject.includes("WhatsApp");
+
     const contactName = gmailHelper.getContactByEmail(senderEmail);
     const hasContactCode = CONTACT_CODE_REGEX.test(contactName);
     const contactInferredLabels = inferLabelsFromContact(contactName);
@@ -193,16 +235,16 @@ async function processThread(threadId) {
 
     const isExistingBeneficiary = hasContactCode || allClientLabels.size > 0;
     if (!isExistingBeneficiary) {
-      console.log(`ℹ️ [SKIP] ${senderEmail} nu este încă marcat ca beneficiar.`);
-      return { status: "not_beneficiary" };
+      return await handleNonBeneficiaryThread({
+        threadId,
+        lastMsg,
+        senderEmail,
+        subject,
+        unansweredCombined,
+        isWhatsAppThread,
+        threadLabelSet
+      });
     }
-
-    const unansweredTexts = [];
-    for (let i = messages.length - 1; i >= 0; i--) {
-      if ((messages[i].labelIds || []).includes("SENT")) break;
-      unansweredTexts.unshift(gmailHelper.extractBodyText(messages[i].payload).trim());
-    }
-    const unansweredCombined = unansweredTexts.filter(Boolean).join("\n\n");
 
     const conversationText = messages
       .slice(-6)
@@ -214,7 +256,6 @@ async function processThread(threadId) {
       })
       .join("\n\n---\n\n");
 
-    const isWhatsAppThread = subject.includes("WhatsApp");
     const clientProfile = describeClientProfile(contactName, [...allClientLabels]);
     const rawQuestion = `${subject}\n${unansweredCombined}`.trim();
 
@@ -257,147 +298,4 @@ REGULI OBLIGATORII:
   - Scurt, clar și direct la obiect, fără fraze de umplutură sau repetiții.
   - Adresare politicoasă și respectuoasă OBLIGATORIU exclusiv cu „dvs.” (niciodată la pertu / „tu”), fără introduceri lungi; intră direct pe puncte numerotate (1., 2.) sau fraze scurte.
   - Nu cere niciodată beneficiarului date sau măsurători care se regăsesc în proiectul întocmit de noi (lungimi de țeavă, trasee, volume, pași, debite). Oferă direct informația tehnică din documente și precizează că verificarea exactă se raportează la proiectul întocmit sau la verificarea din teren.
-  - Pune cel mult un link relevant per punct/subiect. În replyHtml, folosește hyperlink scurt și descriptiv (<a href="URL_EXACT">Text scurt</a>), fără a afișa URL-ul brut lung. În replyPlain, păstrează URL-ul curat.
-  - Folosește ghilimele românești „” și evită expresia „de zile”.
-  - Dacă apar nemulțumiri sau acuze privind partea financiară, calitatea proiectelor, lucrărilor ori ce nu s-a executat/verificat pe șantier: păstrează un ton calm, politicos și echilibrat (fără defensivă sau polemică), raportează-te la datele tehnice/proiect, „Vom remedia greșeala”.
-  - Pe e-mail normal, încheie exact cu:
-     ---
-     sibotherm.com
-     Flavius
-     0750400196
-- Pe fir WhatsApp (${isWhatsAppThread}), scrie și mai scurt, fără semnătură și lasă replyHtml gol ("").
-4. La additionalLabels propune DOAR etichete din lista: ${ASSIGNABLE_PRODUCT_LABELS.join(", ")}, strict dacă rezultă clar din profil/mesaj.`;
-
-      const response = await callGeminiWithFallback({
-        contents: `PROFIL BENEFICIAR:\n${clientProfile}\n\nSUBIECT FIR: ${subject}\n\nMESAJE CLIENT FĂRĂ RĂSPUNS:\n${unansweredCombined}\n\nISTORIC CONVERSAȚIE:\n${conversationText}\n\n${knowledgeContext}`,
-        config: {
-          systemInstruction,
-          temperature: 0.2,
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              isTechnicalQuestion: { type: Type.BOOLEAN },
-              additionalLabels: { type: Type.ARRAY, items: { type: Type.STRING } },
-              replyPlain: { type: Type.STRING },
-              replyHtml: { type: Type.STRING },
-              reason: { type: Type.STRING }
-            },
-            required: ["isTechnicalQuestion", "additionalLabels", "replyPlain", "replyHtml", "reason"]
-          }
-        }
-      });
-
-      result = JSON.parse(response.text);
-    }
-
-    const validExtra = (result.additionalLabels || []).filter(l =>
-      ASSIGNABLE_PRODUCT_LABELS.includes(l)
-    );
-    const labelsToEnsure = [...new Set([...allClientLabels, ...validExtra])].filter(
-      l => !threadLabelSet.has(l)
-    );
-    if (labelsToEnsure.length) {
-      await gmailHelper.applyLabels(gmail, threadId, labelsToEnsure);
-      console.log(`🏷️ [ETICHETE] Aplicat pe firul ${senderEmail}: ${labelsToEnsure.join(", ")}`);
-    }
-
-    if (!result.isTechnicalQuestion) {
-      console.log(`ℹ️ [FĂRĂ CIORNĂ TEHNICĂ] ${senderEmail}: ${result.reason}`);
-      return { status: "not_technical", reason: result.reason };
-    }
-
-    await gmailHelper.upsertTechnicalDraft(gmail, {
-      threadId,
-      lastMessage: lastMsg,
-      plainBody: result.replyPlain,
-      htmlBody: isWhatsAppThread ? "" : result.replyHtml,
-      includeSignature: !isWhatsAppThread
-    });
-    console.log(`📝 [CIORNĂ CREATĂ] Răspuns tehnic salvat în Gmail pentru ${senderEmail} („${subject}”)`);
-    return { status: "draft_created", subject };
-  } catch (err) {
-    console.error(`❌ [EROARE FIR]:`, err.message);
-    return { status: "error", error: err.message };
-  }
-}
-
-async function pollGmailHistory() {
-  if (isPolling || !lastHistoryId) return;
-  isPolling = true;
-  try {
-    const res = await gmail.users.history.list({
-      userId: "me",
-      startHistoryId: lastHistoryId,
-      historyTypes: ["messageAdded"]
-    });
-
-    for (const h of res.data.history || []) {
-      for (const item of h.messagesAdded || []) {
-        const msg = item.message;
-        if (!msg || processedMessages.has(msg.id)) continue;
-        processedMessages.add(msg.id);
-        if (processedMessages.size > 1500) {
-          processedMessages.delete(processedMessages.values().next().value);
-        }
-
-        if ((msg.labelIds || []).includes("SENT") || (msg.labelIds || []).includes("DRAFT")) continue;
-
-        const delayMs = 15000;
-        console.log(`📩 [DETECTAT] Mesaj nou intrat în Gmail, procesez în 15s...`);
-        if (pendingThreads.has(msg.threadId)) clearTimeout(pendingThreads.get(msg.threadId));
-        pendingThreads.set(
-          msg.threadId,
-          setTimeout(() => {
-            pendingThreads.delete(msg.threadId);
-            processThread(msg.threadId);
-          }, delayMs)
-        );
-      }
-    }
-
-    if (res.data.historyId) lastHistoryId = res.data.historyId;
-  } catch (err) {
-    if (err.message?.includes("History not found") || err.code === 404) {
-      const profile = await gmail.users.getProfile({ userId: "me" });
-      lastHistoryId = profile.data.historyId;
-    } else {
-      console.error("⚠️ [EROARE RADAR]:", err.message);
-    }
-  } finally {
-    isPolling = false;
-  }
-}
-
-app.get("/", (_req, res) => res.send("Sibo-AI activ"));
-
-app.get("/test", async (req, res) => {
-  try {
-    const email = (req.query.email || "").trim();
-    if (!email) return res.status(400).send("Adaugă ?email=adresa@exemplu.com");
-    const list = await gmail.users.threads.list({
-      userId: "me",
-      q: `from:${email} -subject:SMSForwarder`,
-      maxResults: 1
-    });
-    const threadId = list.data.threads?.[0]?.id;
-    if (!threadId) return res.status(404).send(`Nu am găsit fir de la ${email}`);
-    const outcome = await processThread(threadId);
-    res.json(outcome);
-  } catch (e) {
-    res.status(500).json({ error: e.message });
-  }
-});
-
-const PORT = process.env.PORT || 10000;
-app.listen(PORT, async () => {
-  console.log(`🚀 Sibo-AI pornit pe portul ${PORT}`);
-  const profile = await gmail.users.getProfile({ userId: "me" });
-  lastHistoryId = profile.data.historyId;
-  await gmailHelper.syncMetadata(oAuth2Client);
-  await refreshKnowledge(oAuth2Client);
-
-  setInterval(pollGmailHistory, 15000);
-  setInterval(() => gmailHelper.syncMetadata(oAuth2Client), 1800000);
-  setInterval(() => refreshKnowledge(oAuth2Client), 1800000);
-});
+  - Pune cel mult un link relevant per punct/subiect
