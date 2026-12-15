@@ -8,6 +8,11 @@
   - Întrebări tehnice / de proiectare fără aceste subiecte -> ciornă `Nu putem onora cererea dvs.` (fără formule de scuze) și eticheta `Nu•client`.
 
 ---
+## 2026-12-15 — index.js & gmail.js (răspuns în fir + flux potențiali clienți)
+- **Adăugat:** `handleNonBeneficiaryThread`, răspuns SiboGPT pe preț/logistică și refuz `Nu putem onora cererea dvs.` + eticheta `Nu•client` pe cazurile tehnice/de proiectare fără subiecte eligibile.
+- **Modificat:** în `gmail.js` (`upsertTechnicalDraft`) s-au setat explicit `From`, `In-Reply-To` și `References` pentru păstrarea răspunsului în fir.
+- **Ce merge bine:** răspunsul ajunge în fir și la destinatar; refuzul `Nu•client` și folosirea „dvs.” funcționează.
+- **Ce lipsește / de lăsat așa:** verificarea subiectului nu este prioritară (se răspunde pe fire existente); etichetele de colegi (`#Bo`, `#Fl`) și noile reguli de amplasare/proiect rămân pentru etapele următoare.
 
 ## 2026-12-15 — index.js (integrare potențiali clienți + reparații ciornă/subiect)
 - **Ce am adăugat:**
