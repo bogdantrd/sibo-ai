@@ -1,6 +1,7 @@
 const { google } = require("googleapis");
 
 const OWN_DOMAINS = ["@sibotherm.com"];
+const DEFAULT_FROM_EMAIL = "mail@sibotherm.com";
 const IGNORED_SENDERS = [
   "forms-receipts-noreply@google.com",
   "noreply",
@@ -30,13 +31,19 @@ function createClients(auth) {
 
 function repairMojibake(str = "") {
   const input = String(str || "");
-  if (!/[ÃÄÅÂ]/.test(input)) return input;
+  if (!/[ÃÄÅÂÈ]/.test(input)) return input;
   try {
     const decoded = Buffer.from(input, "latin1").toString("utf8");
     return decoded && !decoded.includes("\uFFFD") ? decoded : input;
   } catch {
     return input;
   }
+}
+
+function ensureAngleMsgId(val = "") {
+  const trimmed = String(val || "").trim();
+  if (!trimmed) return "";
+  return trimmed.startsWith("<") ? trimmed : `<${trimmed}>`;
 }
 
 async function syncMetadata(auth) {
@@ -191,8 +198,16 @@ async function upsertTechnicalDraft(gmail, {
   const headers = lastMessage.payload.headers || [];
   const fromEmail = parseEmailAddress(getHeader(headers, "From"));
   const subject = buildReplySubject(getHeader(headers, "Subject") || "");
-  const rfcMessageId = getHeader(headers, "Message-ID");
-  const references = [getHeader(headers, "References"), rfcMessageId].filter(Boolean).join(" ");
+  const rawMessageId =
+    getHeader(headers, "Message-ID") ||
+    getHeader(headers, "Message-Id") ||
+    getHeader(headers, "message-id");
+  const rfcMessageId = ensureAngleMsgId(rawMessageId);
+  const existingRefs = getHeader(headers, "References")
+    .split(/\s+/)
+    .map(ensureAngleMsgId)
+    .filter(Boolean);
+  const references = [...new Set([...existingRefs, rfcMessageId].filter(Boolean))].join(" ");
 
   const ccUnique = [
     ...new Set(
@@ -234,6 +249,7 @@ async function upsertTechnicalDraft(gmail, {
 
   const boundary = "SIBO_AI_DRAFT_ALT";
   const headerLines = [
+    `From: ${DEFAULT_FROM_EMAIL}`,
     `To: ${fromEmail}`,
     ccUnique.length ? `Cc: ${ccUnique.join(", ")}` : "",
     `Subject: ${subject}`,
