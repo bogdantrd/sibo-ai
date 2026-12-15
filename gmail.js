@@ -28,6 +28,17 @@ function createClients(auth) {
   };
 }
 
+function repairMojibake(str = "") {
+  const input = String(str || "");
+  if (!/[ÃÄÅÂ]/.test(input)) return input;
+  try {
+    const decoded = Buffer.from(input, "latin1").toString("utf8");
+    return decoded && !decoded.includes("\uFFFD") ? decoded : input;
+  } catch {
+    return input;
+  }
+}
+
 async function syncMetadata(auth) {
   const { gmail, people } = createClients(auth);
 
@@ -137,7 +148,7 @@ async function applyLabels(gmail, threadId, labelNames) {
 }
 
 function buildReplySubject(rawSubject = "") {
-  const trimmed = (rawSubject || "").trim();
+  const trimmed = repairMojibake(rawSubject || "").trim();
   if (!trimmed) return "Re:";
   return /^re:/i.test(trimmed) ? trimmed : `Re: ${trimmed}`;
 }
