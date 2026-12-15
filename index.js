@@ -36,7 +36,7 @@ const NON_CLIENT_LABEL = "Nu•client";
 
 function repairMojibake(str = "") {
   const input = String(str || "");
-  if (!/[ÃÄÅÂ]/.test(input)) return input;
+  if (!/[ÃÄÅÂÈ]/.test(input)) return input;
   try {
     const decoded = Buffer.from(input, "latin1").toString("utf8");
     return decoded && !decoded.includes("\uFFFD") ? decoded : input;
