@@ -45,12 +45,6 @@ function repairMojibake(str = "") {
   }
 }
 
-function buildReplySubject(rawSubject = "") {
-  const cleaned = repairMojibake(String(rawSubject || "")).trim();
-  if (!cleaned) return "Re: ";
-  return /^re:\s*/i.test(cleaned) ? cleaned : `Re: ${cleaned}`;
-}
-
 function normalizeSiboGptResult(raw) {
   if (!raw) return { answer: "", source: "", toolName: "" };
   if (typeof raw === "string") {
@@ -198,31 +192,6 @@ function hasAnyQuestionOrRequest(text = "") {
   return cleaned.replace(/\s+/g, " ").length >= 12;
 }
 
-async function saveThreadReplyDraft({
-  threadId,
-  lastMsg,
-  subject,
-  plainBody,
-  htmlBody,
-  isWhatsAppThread
-}) {
-  const headers = lastMsg?.payload?.headers || [];
-  const messageIdHeader = gmailHelper.getHeader(headers, "Message-ID") || gmailHelper.getHeader(headers, "Message-Id") || "";
-  const referencesHeader = gmailHelper.getHeader(headers, "References") || "";
-  const replySubject = buildReplySubject(subject);
-
-  return await gmailHelper.upsertTechnicalDraft(gmail, {
-    threadId,
-    lastMessage: lastMsg,
-    subject: replySubject,
-    inReplyTo: messageIdHeader,
-    references: referencesHeader ? `${referencesHeader} ${messageIdHeader}`.trim() : messageIdHeader,
-    plainBody,
-    htmlBody: isWhatsAppThread ? "" : htmlBody,
-    includeSignature: !isWhatsAppThread
-  });
-}
-
 async function handleNonBeneficiaryThread({
   threadId,
   lastMsg,
@@ -250,16 +219,15 @@ async function handleNonBeneficiaryThread({
       const siboData = normalizeSiboGptResult(rawSibo);
       if (siboData.answer) {
         const bodies = buildDirectCopyPasteBodies(siboData.answer, isWhatsAppThread);
-        await saveThreadReplyDraft({
+        await gmailHelper.upsertTechnicalDraft(gmail, {
           threadId,
-          lastMsg,
-          subject,
+          lastMessage: lastMsg,
           plainBody: bodies.replyPlain,
-          htmlBody: bodies.replyHtml,
-          isWhatsAppThread
+          htmlBody: isWhatsAppThread ? "" : bodies.replyHtml,
+          includeSignature: !isWhatsAppThread
         });
-        console.log(`📝 [CIORNĂ PROSPECT SIBOGPT] Salvată în firul Gmail pentru ${senderEmail} („${buildReplySubject(subject)}”)`);
-        return { status: "prospect_draft_sibogpt", subject: buildReplySubject(subject) };
+        console.log(`📝 [CIORNĂ PROSPECT SIBOGPT] Salvată în Gmail pentru ${senderEmail} („${subject}”)`);
+        return { status: "prospect_draft_sibogpt", subject };
       }
     } catch (err) {
       console.warn(`⚠️ [PROSPECT SIBOGPT] Eroare la apelul SiboGPT: ${err.message}`);
@@ -268,21 +236,20 @@ async function handleNonBeneficiaryThread({
 
   console.log(`🚫 [PROSPECT TEHNIC/PROIECTARE] Generez răspuns standard pentru ${senderEmail}.`);
   const bodies = buildDirectCopyPasteBodies(NON_ELIGIBLE_PROSPECT_REPLY, isWhatsAppThread);
-  await saveThreadReplyDraft({
+  await gmailHelper.upsertTechnicalDraft(gmail, {
     threadId,
-    lastMsg,
-    subject,
+    lastMessage: lastMsg,
     plainBody: bodies.replyPlain,
-    htmlBody: bodies.replyHtml,
-    isWhatsAppThread
+    htmlBody: isWhatsAppThread ? "" : bodies.replyHtml,
+    includeSignature: !isWhatsAppThread
   });
 
   if (!threadLabelSet || !threadLabelSet.has(NON_CLIENT_LABEL)) {
     await gmailHelper.applyLabels(gmail, threadId, [NON_CLIENT_LABEL]);
   }
 
-  console.log(`📝 [CIORNĂ PROSPECT REFUZ] Salvată în firul Gmail și etichetată „${NON_CLIENT_LABEL}” pentru ${senderEmail} („${buildReplySubject(subject)}”)`);
-  return { status: "prospect_not_eligible", subject: buildReplySubject(subject) };
+  console.log(`📝 [CIORNĂ PROSPECT REFUZ] Salvată în Gmail și etichetată „${NON_CLIENT_LABEL}” pentru ${senderEmail} („${subject}”)`);
+  return { status: "prospect_not_eligible", subject };
 }
 
 async function callGeminiWithFallback(params) {
@@ -468,16 +435,15 @@ REGULI OBLIGATORII:
       return { status: "not_technical", reason: result.reason };
     }
 
-    await saveThreadReplyDraft({
+    await gmailHelper.upsertTechnicalDraft(gmail, {
       threadId,
-      lastMsg,
-      subject,
+      lastMessage: lastMsg,
       plainBody: result.replyPlain,
-      htmlBody: result.replyHtml,
-      isWhatsAppThread
+      htmlBody: isWhatsAppThread ? "" : result.replyHtml,
+      includeSignature: !isWhatsAppThread
     });
-    console.log(`📝 [CIORNĂ CREATĂ] Răspuns tehnic salvat în firul Gmail pentru ${senderEmail} („${buildReplySubject(subject)}”)`);
-    return { status: "draft_created", subject: buildReplySubject(subject) };
+    console.log(`📝 [CIORNĂ CREATĂ] Răspuns tehnic salvat în Gmail pentru ${senderEmail} („${subject}”)`);
+    return { status: "draft_created", subject };
   } catch (err) {
     console.error(`❌ [EROARE FIR]:`, err.message);
     return { status: "error", error: err.message };
