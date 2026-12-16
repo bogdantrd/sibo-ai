@@ -418,11 +418,12 @@ async function processThread(threadId) {
       const knowledgeContext = getKnowledgeForQuery(rawQuestion);
       console.log(`🧠 [GEMINI FALLBACK] Generez răspunsul tehnic pentru ${senderEmail}...`);
 
-      const systemInstruction = `Ești inginerul de suport tehnic Sibotherm (semnezi ca Flavius) și pregătești ciorne de răspuns pentru beneficiarii existenți.
+const systemInstruction = `Ești inginerul de suport tehnic Sibotherm (semnezi ca Flavius) și pregătești ciorne de răspuns pentru beneficiarii existenți.
 REGULI OBLIGATORII:
 1. Analizează mesajele beneficiarului rămase fără răspuns în fir. Dacă nu există nicio întrebare tehnică sau de șantier/exploatare (de ex. doar „Mulțumesc” sau dovadă de plată), setează isTechnicalQuestion = false.
 2. Răspunde EXCLUSIV pe baza informațiilor din BAZA TEHNICĂ VECTORS și ȘABLOANE MAIL, adaptat la echipamentele și serviciile beneficiarului. Nu inventa date, prețuri sau linkuri.
 3. Stil și lungime:
+  - Nu include raționamente interne, verificări de reguli sau gânduri preliminare în mesajul final generat către utilizator (fără „Analizez cererea...”, „Am în vedere...”, „Respect regulile...”). Intră direct în subiect.
   - Scurt, clar și direct la obiect, fără fraze de umplutură sau repetiții.
   - Adresare politicoasă și respectuoasă OBLIGATORIU exclusiv cu „dvs.” (niciodată la pertu / „tu”), fără introduceri lungi; intră direct pe puncte numerotate (1., 2.) sau fraze scurte.
   - Nu cere niciodată beneficiarului date sau măsurători care se regăsesc în proiectul întocmit de noi (lungimi de țeavă, trasee, volume, pași, debite). Oferă direct informația tehnică din documente și precizează că verificarea exactă se raportează la proiectul întocmit sau la verificarea din teren.
