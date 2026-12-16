@@ -1,5 +1,16 @@
 const DEFAULT_CHAT_URL = 'https://www.sibotherm.com/wp-json/sibotherm/v1/chat';
 const DEFAULT_MCP_URL = 'https://www.sibotherm.com/wp-json/mcp/v1/http';
+const DEFAULT_TIMEOUT_MS = 90000;
+
+function isPingResponse(text = '') {
+  const t = String(text || '').trim();
+  if (!t) return true;
+  if (/^ping\s+successful\b/i.test(t)) return true;
+  if (/"name"\s*:\s*"Sibotherm Supply"/i.test(t) && /"time"\s*:/i.test(t) && t.length < 300) {
+    return true;
+  }
+  return false;
+}
 
 function extractTextFromMcpResult(result) {
   if (!result) return '';
@@ -45,7 +56,7 @@ async function querySiboGptChatRest({ question, clientProfile = null, botId = 'd
   if (!chatUrl) return null;
 
   const controller = new AbortController();
-  const timeoutMs = Number(process.env.SIBOGPT_MCP_TIMEOUT_MS || 25000);
+  const timeoutMs = Number(process.env.SIBOGPT_MCP_TIMEOUT_MS || DEFAULT_TIMEOUT_MS);
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
@@ -69,6 +80,9 @@ async function querySiboGptChatRest({ question, clientProfile = null, botId = 'd
     const answer = data ? extractTextFromMcpResult(data) : '';
     if (!answer) {
       throw new Error('REST Chat a întors răspuns gol.');
+    }
+    if (isPingResponse(answer)) {
+      throw new Error('REST Chat a întors doar răspuns de ping.');
     }
 
     return {
@@ -122,6 +136,7 @@ function selectBestTool(tools, preferredName = '') {
       const hay = `${name} ${desc}`.toLowerCase();
       let score = 0;
       if (/sibo|ask|query|knowledge|rag|chat|search|docs|faq|ai/i.test(hay)) score += 10;
+      if (/\bping\b|\bhealth\b/i.test(hay)) score -= 50;
       if (/delete|remove|update|create|write|install|plugin|theme|order|product|user/i.test(name.toLowerCase())) {
         score -= 15;
       }
@@ -142,7 +157,7 @@ async function querySiboGptMcpOnly({ question, clientProfile = null }) {
   }
 
   const controller = new AbortController();
-  const timeoutMs = Number(process.env.SIBOGPT_MCP_TIMEOUT_MS || 25000);
+  const timeoutMs = Number(process.env.SIBOGPT_MCP_TIMEOUT_MS || DEFAULT_TIMEOUT_MS);
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   const headers = buildAuthHeaders(token);
@@ -229,6 +244,9 @@ async function querySiboGptMcpOnly({ question, clientProfile = null }) {
     const answer = extractTextFromMcpResult(callResult);
     if (!answer) {
       throw new Error(`Tool-ul MCP "${chosen.name}" a întors conținut gol.`);
+    }
+    if (isPingResponse(answer)) {
+      throw new Error(`Tool-ul MCP "${chosen.name}" a întors doar răspuns de ping.`);
     }
 
     return {
