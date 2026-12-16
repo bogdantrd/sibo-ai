@@ -45,13 +45,47 @@ function repairMojibake(str = "") {
   }
 }
 
+function stripThinkingSummary(text = "") {
+  const lines = String(text || "").replace(/\r\n/g, "\n").split("\n");
+  const filtered = [];
+  let skippingBlock = false;
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+
+    if (/^\*{0,2}rezumatul gândurilor/i.test(trimmed)) {
+      skippingBlock = true;
+      continue;
+    }
+
+    if (skippingBlock) {
+      if (!trimmed) {
+        skippingBlock = false;
+        continue;
+      }
+      if (/^[-*•]\s+/.test(trimmed)) {
+        continue;
+      }
+      skippingBlock = false;
+    }
+
+    filtered.push(line);
+  }
+
+  return filtered.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
 function normalizeSiboGptResult(raw) {
   if (!raw) return { answer: "", source: "", toolName: "" };
   if (typeof raw === "string") {
-    return { answer: repairMojibake(raw).trim(), source: "sibogpt", toolName: "" };
+    return {
+      answer: stripThinkingSummary(repairMojibake(raw)),
+      source: "sibogpt",
+      toolName: ""
+    };
   }
   return {
-    answer: repairMojibake(String(raw.answer || raw.reply || raw.text || "")).trim(),
+    answer: stripThinkingSummary(repairMojibake(String(raw.answer || raw.reply || raw.text || ""))),
     source: String(raw.source || "sibogpt"),
     toolName: String(raw.toolName || ""),
   };
