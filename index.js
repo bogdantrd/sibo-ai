@@ -31,11 +31,16 @@ const processedMessages = new Set();
 const pendingThreads = new Map();
 
 const EMAIL_SIGNATURE = "\n\n---\nsibotherm.com\nFlavius\n0750400196";
-const NON_ELIGIBLE_PROSPECT_REPLY = "Nu putem onora cererea dvs.";
-const NON_CLIENT_LABEL = "Nu•client";
 
-const META_THINKING_PARAGRAPH_RX =
-  /(^\*{0,2}rezumatul gândurilor\b|\b(analizez|analizând)\s+(cererea|întrebarea|mesajul|solicitarea|datele)\b|\bcererea utilizatorului\b|\bam în vedere\b|\brespect regulile\b|\bregulile stricte de redactare\b|\bfără semne de exclamare\b|\bfără introducere sau încheiere\b|\bghilimele românești\b|\biau în calcul următoarele\b|\bam determinat costurile\b|\bidentific două variante\b|\bdin embedding|\bformula\s+[„"]vă rog,\s*vedeți)/i;
+// Opțional în .env: etichetă suplimentară pusă când beneficiarul deschide un fir nou (ex.: "Fir•nou")
+const OUT_OF_THREAD_LABEL = (process.env.OUT_OF_THREAD_LABEL || "").trim();
+
+// Opțional în .env: dacă este "true", când beneficiarul deschide un fir nou în loc să răspundă
+// în firul existent, ciorna de răspuns se salvează direct în firul deja început cu acel beneficiar.
+const REPLY_IN_EXISTING_THREAD = process.env.REPLY_IN_EXISTING_THREAD === "true";
+
+const META_THINKING_RX =
+  /(^\*{0,2}(rezumatul gândurilor|gândire|thinking|thought summary|analiza cererii|calculul costurilor)\b|\b(analizez|analizând)\s+(cererea|întrebarea|mesajul|solicitarea|datele|contextul)\b|\b(cererea|întrebarea)\s+(utilizatorului|beneficiarului|clientului)\b|\b(utilizatorul|beneficiarul|clientul)\s+(întreabă|dorește|cere|solicită|vrea să știe|menționează)\b|\bam în vedere\b|\biau în calcul\b|\brețin că\b|\brespect regulile\b|\bregulile stricte de redactare\b|\bfără semne de exclamare\b|\bfără introducere sau încheiere\b|\bghilimele românești\b|\bidentific două variante\b|\bam determinat costurile\b|\bformula\s+[„"]vă rog,\s*vedeți|\bthe user is asking\b|\banalyzing the request\b|\baccording to the rules\b)/i;
 
 function repairMojibake(str = "") {
   const input = String(str || "");
@@ -91,8 +96,39 @@ function isSiboImpostorRefusal(text = "") {
   );
 }
 
-function stripThinkingDeterministic(text = "") {
-  const clean = String(text || "").replace(/\r\n/g, "\n").trim();
+function extractSignificantWords(str = "") {
+  return String(str || "")
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/[^a-z0-9]+/g, " ")
+    .split(/\s+/)
+    .filter((w) => w.length >= 4);
+}
+
+function computeWordOverlapRatio(candidateParagraph, restOfText) {
+  const wordsA = [...new Set(extractSignificantWords(candidateParagraph))];
+  if (wordsA.length < 6) return 0;
+  const wordsB = new Set(extractSignificantWords(restOfText));
+  let hits = 0;
+  for (const w of wordsA) {
+    if (wordsB.has(w)) hits++;
+  }
+  return hits / wordsA.length;
+}
+
+function stripThinkingDeterministic(input = "") {
+  let clean = String(input || "")
+    .replace(/\r\n/g, "\n")
+    .replace(/<think\b[^>]*>[\s\S]*?<\/think>/gi, "")
+    .replace(/<thought\b[^>]*>[\s\S]*?<\/thought>/gi, "")
+    .replace(/<reasoning\b[^>]*>[\s\S]*?<\/reasoning>/gi, "")
+    .replace(/\[thought\][\s\S]*?\[\/thought\]/gi, "")
+    // Dacă un titlu bold (**Titlu**) este lipit cu un singur \n de paragraful următor, îl separăm
+    .replace(/^(\*\*[^*\n]{3,180}\*\*)\n(?!\n)/, "$1\n\n")
+    .trim();
+
   if (!clean) return "";
 
   let paragraphs = clean
@@ -102,104 +138,135 @@ function stripThinkingDeterministic(text = "") {
 
   if (paragraphs.length <= 1) return clean;
 
-  const startsWithStandaloneBoldTitle = /^\*\*[^*\n]{4,160}\*\*$/.test(paragraphs[0]);
-  const startsWithMeta =
-    META_THINKING_PARAGRAPH_RX.test(paragraphs[0]) ||
-    (paragraphs[1] && META_THINKING_PARAGRAPH_RX.test(paragraphs[1]));
-
-  // 1. Dacă răspunsul conține două blocuri complete care ambele au „Vă rog, vedeți...”,
-  // primul fiind rezumatul/gândirea și al doilea răspunsul final, păstrăm doar al doilea bloc.
-  if (startsWithStandaloneBoldTitle || startsWithMeta) {
-    const seeIndices = [];
-    for (let i = 0; i < paragraphs.length; i++) {
-      if (/vă rog,\s*vedeți\b/i.test(paragraphs[i])) {
-        seeIndices.push(i);
-      }
+  // 1. Dacă apar două încheieri cu „Vă rog, vedeți...” (prima din rezumatul gândirii, a doua din răspunsul final)
+  const seeIndices = [];
+  for (let i = 0; i < paragraphs.length; i++) {
+    if (/vă rog,\s*vedeți\b/i.test(paragraphs[i])) {
+      seeIndices.push(i);
     }
-    if (seeIndices.length >= 2 && seeIndices[0] < paragraphs.length - 1) {
+  }
+  if (seeIndices.length >= 2 && seeIndices[0] < paragraphs.length - 1) {
+    const firstBlock = paragraphs.slice(0, seeIndices[0] + 1).join("\n\n");
+    const secondBlock = paragraphs.slice(seeIndices[0] + 1).join("\n\n");
+    if (
+      /^\*\*[^*\n]{3,180}\*\*$/.test(paragraphs[0]) ||
+      META_THINKING_RX.test(firstBlock) ||
+      computeWordOverlapRatio(firstBlock, secondBlock) >= 0.45
+    ) {
       paragraphs = paragraphs.slice(seeIndices[0] + 1);
     }
   }
 
-  // 2. Elimină paragrafele de la început care conțin meta-analiză internă explicită.
-  while (paragraphs.length > 1 && META_THINKING_PARAGRAPH_RX.test(paragraphs[0])) {
+  // 2. Elimină toate paragrafele de la început care conțin expresii explicite de gândire/meta-analiză
+  while (paragraphs.length > 1 && META_THINKING_RX.test(paragraphs[0])) {
     paragraphs.shift();
   }
 
-  // 3. Dacă primul paragraf este un titlu bold (**Titlu**), urmat de un rezumat fără ancore HTML,
-  // iar restul răspunsului reia explicația și include ancore <a href="...">, păstrăm doar partea finală.
-  if (
-    paragraphs.length >= 3 &&
-    /^\*\*[^*\n]{4,160}\*\*$/.test(paragraphs[0]) &&
-    !/<a\s+href=/i.test(paragraphs[1]) &&
-    paragraphs.slice(2).some((p) => /<a\s+href=/i.test(p))
-  ) {
-    const w1 = paragraphs[1].split(/\s+/).slice(0, 2).join(" ").toLowerCase();
-    const w2 = paragraphs[2].split(/\s+/).slice(0, 2).join(" ").toLowerCase();
-    if (w1 === w2 || /^(pentru|la|în|dacă|prețul|costul)\b/i.test(paragraphs[2])) {
-      paragraphs = paragraphs.slice(2);
+  // 3. Elimină titlul bold de început (**Titlu**) + paragrafele-rezumat ale gândirii care sunt reluate în răspunsul final
+  if (paragraphs.length >= 2 && /^\*\*[^*\n]{3,180}\*\*$/.test(paragraphs[0])) {
+    const restAfterTitle = paragraphs.slice(1).join("\n\n");
+    if (
+      paragraphs.length >= 3 &&
+      !/<a\s+href=/i.test(paragraphs[1]) &&
+      computeWordOverlapRatio(paragraphs[1], paragraphs.slice(2).join("\n\n")) >= 0.45
+    ) {
+      paragraphs.shift(); // scoate titlul bold
+      while (
+        paragraphs.length > 1 &&
+        !/<a\s+href=/i.test(paragraphs[0]) &&
+        !/^vă rog,\s*vedeți\b/i.test(paragraphs[1]) &&
+        computeWordOverlapRatio(paragraphs[0], paragraphs.slice(1).join("\n\n")) >= 0.45
+      ) {
+        paragraphs.shift(); // scoate paragrafele-rezumat duplicate
+      }
+    } else if (/<a\s+href=/i.test(restAfterTitle) && META_THINKING_RX.test(paragraphs[0])) {
+      paragraphs.shift();
     }
+  }
+
+  // 4. Chiar și fără titlu bold: dacă primul paragraf nu are link HTML și este repetat aproape integral (>58%) în paragrafele următoare
+  while (
+    paragraphs.length >= 2 &&
+    !/<a\s+href=/i.test(paragraphs[0]) &&
+    !/^vă rog,\s*vedeți\b/i.test(paragraphs[1]) &&
+    computeWordOverlapRatio(paragraphs[0], paragraphs.slice(1).join("\n\n")) >= 0.58
+  ) {
+    paragraphs.shift();
   }
 
   return paragraphs.join("\n\n").trim();
 }
 
 async function cleanSiboGptAnswer(rawText = "") {
-  const text = repairMojibake(String(rawText || ""))
-    .replace(/\r\n/g, "\n")
-    .replace(/<think\b[^>]*>[\s\S]*?<\/think>/gi, "")
-    .replace(/<thought\b[^>]*>[\s\S]*?<\/thought>/gi, "")
-    .replace(/\[thought\][\s\S]*?\[\/thought\]/gi, "")
-    .trim();
+  const preCleaned = stripThinkingDeterministic(repairMojibake(String(rawText || "")));
+  if (!preCleaned || isPingOnlyResponse(preCleaned)) return "";
 
-  if (!text || isPingOnlyResponse(text)) return "";
+  const rawLines = preCleaned.split("\n");
+  const entries = rawLines
+    .map((line, rawIdx) => ({ rawIdx, trimmed: line.trim() }))
+    .filter((e) => e.trimmed.length > 0);
 
-  const paragraphs = text
-    .split(/\n\s*\n/)
-    .map((p) => p.trim())
-    .filter(Boolean);
-
-  if (paragraphs.length <= 1) {
-    return stripThinkingDeterministic(text);
-  }
+  if (entries.length <= 1) return preCleaned;
 
   try {
-    const numbered = paragraphs
-      .map((p, idx) => `[PARAGRAF ${idx}]\n${p}`)
-      .join("\n\n");
+    const numberedLines = entries
+      .map((e, idx) => `[${idx}] ${e.trimmed}`)
+      .join("\n");
 
-    const res = await ai.models.generateContent({
-      model: "gemini-2.5-flash",
-      contents: numbered,
-      config: {
-        systemInstruction: `Primești textul brut returnat de SiboGPT, împărțit în paragrafe numerotate de la 0 la ${paragraphs.length - 1}.
-Deoarece SiboGPT are modul "thinking" activat, răspunsul brut conține adesea la început 1 sau mai multe paragrafe de gândire internă, analiză a cererii, verificare a regulilor de redactare sau o primă ciornă-rezumat (ex.: un titlu în bold precum „**Echilibrarea termică...**” ori „**Calculul costurilor...**” urmat de un rezumat fără tag-uri HTML <a href> sau cu URL-uri brute, ori fraze la persoana I precum „Analizez cererea...”, „Am în vedere...”, „Respect regulile...”), după care urmează RĂSPUNSUL FINAL curat destinat clientului (care reia ideea direct pentru client și conține de regulă tag-uri <a href="...">).
-Determină startIndex = indexul exact al primului paragraf din RĂSPUNSUL FINAL destinat clientului:
-- Dacă la început există gândire internă sau o primă variantă preliminară reluată apoi în varianta finală, returnează indexul de unde începe varianta finală.
-- Dacă textul NU are gândire internă și nici dublură preliminară la început, returnează 0.`,
-        temperature: 0,
-        responseMimeType: "application/json",
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            startIndex: { type: Type.INTEGER }
-          },
-          required: ["startIndex"]
+    const promptConfig = {
+      systemInstruction: `Primești răspunsul brut de la SiboGPT, împărțit pe linii numerotate de la 0 la ${entries.length - 1}.
+Uneori, din cauza modului "thinking", la începutul textului rămân linii de gândire internă, meta-analiză sau o primă versiune-rezumat (de ex. un titlu bold „**...**” urmat de un rezumat fără tag-uri HTML <a href>, după care RĂSPUNSUL FINAL reia explicația de la început și se termină de regulă cu „Vă rog, vedeți <a href="...">...</a>”).
+Returnează JSON cu "startEntryIndex" = indexul exact al primei linii din RĂSPUNSUL FINAL destinat clientului:
+- Dacă la început există gândire internă SAU o primă variantă preliminară care este reluată/reformulată mai jos în răspunsul final, pune indexul liniei unde începe varianta finală.
+- Dacă textul este deja un singur răspuns curat, fără gândire internă și fără dublură la început, returnează 0.
+- Nu alege niciodată un index care ar lăsa doar linia finală „Vă rog, vedeți...”.`,
+      temperature: 0,
+      thinkingConfig: { thinkingBudget: 0 },
+      responseMimeType: "application/json",
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          startEntryIndex: { type: Type.INTEGER }
+        },
+        required: ["startEntryIndex"]
+      }
+    };
+
+    let res;
+    try {
+      res = await ai.models.generateContent({
+        model: "gemini-2.5-flash",
+        contents: numberedLines,
+        config: promptConfig
+      });
+    } catch (sdkErr) {
+      const { thinkingConfig, ...fallbackConfig } = promptConfig;
+      res = await ai.models.generateContent({
+        model: "gemini-2.5-flash",
+        contents: numberedLines,
+        config: fallbackConfig
+      });
+    }
+
+    const jsonMatch = String(res.text || "").match(/\{[\s\S]*\}/);
+    if (jsonMatch) {
+      const parsed = JSON.parse(jsonMatch[0]);
+      const idx = Number(parsed.startEntryIndex);
+      if (Number.isInteger(idx) && idx > 0 && idx < entries.length) {
+        const candidateSlice = rawLines.slice(entries[idx].rawIdx).join("\n").trim();
+        const onlyClosingLink =
+          /^vă rog,\s*vedeți\b/i.test(candidateSlice) && candidateSlice.split("\n").length <= 2;
+
+        if (candidateSlice && !onlyClosingLink) {
+          return stripThinkingDeterministic(candidateSlice);
         }
       }
-    });
-
-    const parsed = JSON.parse(res.text || "{}");
-    const idx = Number(parsed.startIndex);
-    if (Number.isInteger(idx) && idx >= 0 && idx < paragraphs.length) {
-      const sliced = paragraphs.slice(idx).join("\n\n").trim();
-      return stripThinkingDeterministic(sliced);
     }
   } catch (err) {
-    console.warn(`⚠️ [CLEAN THINKING] Fallback pe filtrul determinist (${err.message})`);
+    console.warn(`⚠️ [CLEAN THINKING] Fallback determinist (${err.message})`);
   }
 
-  return stripThinkingDeterministic(text);
+  return preCleaned;
 }
 
 async function querySiboGptSafe({ question, clientProfile, subject, retries = 1 }) {
@@ -212,28 +279,31 @@ async function querySiboGptSafe({ question, clientProfile, subject, retries = 1 
         typeof raw === "string"
           ? raw
           : String(raw?.answer || raw?.reply || raw?.text || "");
-      const cleaned = await cleanSiboGptAnswer(rawText);
 
+      console.log(`🔍 [SIBOGPT RAW] (${rawText.length} chr): ${rawText.slice(0, 220).replace(/\n/g, " ⏎ ")}...`);
+
+      const cleaned = await cleanSiboGptAnswer(rawText);
       if (cleaned) {
+        console.log(`✂️ [SIBOGPT CURĂȚAT] (${cleaned.length} chr): ${cleaned.slice(0, 220).replace(/\n/g, " ⏎ ")}...`);
         return {
           answer: cleaned,
           source: typeof raw === "string" ? "sibogpt" : String(raw?.source || "sibogpt"),
           toolName: typeof raw === "string" ? "" : String(raw?.toolName || "")
         };
       }
-      lastError = new Error("Răspuns SiboGPT gol după filtrarea ping/thinking.");
+      lastError = new Error("Răspuns gol după filtrarea ping/thinking.");
     } catch (err) {
       lastError = err;
     }
 
     if (attempt < retries) {
-      console.warn(`⏳ [SIBOGPT RETRY] Reîncerc apelul SiboGPT în 2s (${lastError?.message || "fără răspuns"})...`);
+      console.warn(`⏳ [SIBOGPT RETRY] Reîncerc în 2s (${lastError?.message || "fără răspuns"})...`);
       await new Promise((resolve) => setTimeout(resolve, 2000));
     }
   }
 
   if (lastError) {
-    console.warn(`⚠️ [SIBOGPT] Indisponibil după ${retries + 1} încercări: ${lastError.message}`);
+    console.warn(`⚠️ [SIBOGPT] Nu s-a putut obține răspuns: ${lastError.message}`);
   }
   return { answer: "", source: "", toolName: "" };
 }
@@ -345,266 +415,59 @@ function hasAnyQuestionOrRequest(text = "") {
   return cleaned.replace(/\s+/g, " ").length >= 12;
 }
 
-function fallbackClassifyProspect(latestText = "") {
-  const norm = repairMojibake(String(latestText || ""))
-    .toLowerCase()
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .trim();
-
-  if (!norm) return "NO_QUESTION";
-
-  if (
-    /^(ok,?\s*)?(multumesc|mersi|am inteles|in regula|perfect|buna ziua)[.!,\s]*$/i.test(norm)
-  ) {
-    return "NO_QUESTION";
-  }
-
-  // Blocăm explicit întrebările de reglaj tehnic / depanare / branduri și soluții excluse
-  const technicalTroubleshootingRx =
-    /\b(debitmetr\w*|echilibr\w*|reglez|reglaj\w*|robinet\w*|temperatura pe tur|curba de incalzire|eroare|avarie|presiune\w*|aeris\w*|termostat\w*|puffer\w*|butelie de egalizare|grup de amestec|grup de pompare|gpa|vaillant|bosch|buderus|viessmann 050|calorifer\w*|radiator\w*|cazan\w*|termosemineu)\b/;
-
-  if (technicalTroubleshootingRx.test(norm)) {
-    return "INELIGIBLE_TECHNICAL";
-  }
-
-  const commercialOrServicesRx =
-    /\b(pret\w*|cost\w*|cat costa|tarif\w*|ofert\w*|proiect\w*|lucrar\w*|montaj\w*|material\w*|pachet\w*|kit\w*|faceti|executati|livrati|ocupati|sanitar\w*|instalati\w* de apa|ventilati\w*|disponibilitat\w*|incepeti|incepem|termen\w*|cat dureaza|preda\w*|procedur\w*|primul pas|platesc|plat\w*|achit\w*|factur\w*|reducer\w*|judet\w*|deplasar\w*)\b/;
-
-  if (commercialOrServicesRx.test(norm)) {
-    return "ELIGIBLE_COMMERCIAL";
-  }
-
-  return hasAnyQuestionOrRequest(latestText) ? "INELIGIBLE_TECHNICAL" : "NO_QUESTION";
-}
-
-async function classifyProspectIntent({ subject, latestText, recentThreadContext }) {
-  if (!latestText || !latestText.trim()) {
-    return { intent: "NO_QUESTION", standaloneQuestion: "" };
-  }
-
+async function findExistingBeneficiaryThread(senderEmail, currentThreadId, isWhatsAppThread) {
+  if (isWhatsAppThread) return null;
   try {
-    const res = await ai.models.generateContent({
-      model: "gemini-2.5-flash",
-      contents: `SUBIECT FIR: ${subject}\n\nCONTEXT SCURT DIN FIR (dacă există):\n${recentThreadContext || "(primul mesaj)"}\n\nMESAJUL ACTUAL AL EXPEDITORULUI (NON-BENEFICIAR):\n${latestText}`,
-      config: {
-        systemInstruction: `Clasifică strict MESAJUL ACTUAL trimis pe email către Sibotherm de o persoană care NU este încă beneficiar înregistrat.
-Categorii permise pentru "intent":
-1. "NO_QUESTION": Mesaj pur politicos fără nicio întrebare sau cerere nouă (ex.: „Mulțumesc”, „Ok, am înțeles”, salut gol).
-2. "ELIGIBLE_COMMERCIAL": Întrebări comerciale și pre-vânzare de la un potențial client nou despre:
-   - prețuri, costuri estimative (proiect, materiale, montaj/lucrare completă, pe mp sau pe casă);
-   - ce servicii, proiecte sau lucrări oferă/execută Sibotherm (IPAT/IRPAT, instalații sanitare/apă IS, instalații termice IT, pompe de căldură PdC, centrale pe gaz CTgaz, încălzire/răcire în pereți sau tavan, ventilație, acoperire pe județe);
-   - disponibilitate, termene de predare proiect sau execuție lucrare;
-   - procedura de comandă, primul pas, formulare/calculatoare de ofertă, facturare, modalități de plată, scăderea/reducerea proiectului la montaj sau materiale.
-   ATENȚIE: Folosește CONTEXTUL DIN FIR doar pentru a înțelege întrebări comerciale scurte de continuare (ex.: „Dar lucrarea cât costă?”, „Preț pentru 150mp spuneam”). Dacă mesajul actual trece la întrebări de suport tehnic/reglaje, NU este ELIGIBLE_COMMERCIAL.
-3. "INELIGIBLE_TECHNICAL": Orice întrebare de suport tehnic, reglaje în instalație (echilibrare parter/etaj, debitmetre, robineți, temperaturi pe tur, curbe meteo, presiune, aerisire, depanare), dimensionare tehnică gratuită fără comandă de proiect, instalații executate de alții sau echipamente excluse (puffer, grup de amestec GPA, butelie de egalizare, termostate, calorifere cu CTgaz, cazane pe lemne, Vaillant, Bosch, Buderus).
+    const res = await gmail.users.threads.list({
+      userId: "me",
+      q: `from:${senderEmail} -subject:SMSForwarder -subject:WhatsApp`,
+      maxResults: 10
+    });
+    const otherThreads = (res.data.threads || []).filter((t) => t.id && t.id !== currentThreadId);
+    if (!otherThreads.length) return null;
 
-Dacă intent = "ELIGIBLE_COMMERCIAL", completează "standaloneQuestion" cu întrebarea comercială a clientului formulată clar și complet în română (adăugând din contextul firului suprafața sau tipul lucrării DOAR dacă mesajul actual este o continuare eliptică de tipul „Dar lucrarea cât costă?”; altfel păstrează întrebarea actuală a clientului). Pentru celelalte categorii lasă "standaloneQuestion" gol ("").`,
-        temperature: 0,
-        responseMimeType: "application/json",
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            intent: {
-              type: Type.STRING,
-              enum: ["NO_QUESTION", "ELIGIBLE_COMMERCIAL", "INELIGIBLE_TECHNICAL"]
-            },
-            standaloneQuestion: { type: Type.STRING }
-          },
-          required: ["intent", "standaloneQuestion"]
+    for (const candidate of otherThreads) {
+      const tRes = await gmail.users.threads.get({
+        userId: "me",
+        id: candidate.id,
+        format: "METADATA",
+        metadataHeaders: ["From", "Subject", "Date"]
+      });
+      const validMsgs = (tRes.data.messages || []).filter(
+        (m) => !(m.labelIds || []).includes("DRAFT") && !(m.labelIds || []).includes("TRASH")
+      );
+      if (!validMsgs.length) continue;
+
+      const candidateLabelSet = new Set();
+      for (const m of validMsgs) {
+        for (const name of gmailHelper.getLabelNames(m.labelIds)) {
+          candidateLabelSet.add(name);
         }
       }
-    });
+      if ([...candidateLabelSet].some(isSkippedLabel)) continue;
 
-    const parsed = JSON.parse(res.text || "{}");
-    if (["NO_QUESTION", "ELIGIBLE_COMMERCIAL", "INELIGIBLE_TECHNICAL"].includes(parsed.intent)) {
+      // Căutăm ultimul mesaj trimis chiar de beneficiar în acel fir (pentru To / In-Reply-To corecte)
+      let lastClientMsgId = null;
+      for (let i = validMsgs.length - 1; i >= 0; i--) {
+        const msgSender = gmailHelper.parseEmailAddress(
+          gmailHelper.getHeader(validMsgs[i].payload?.headers || [], "From")
+        );
+        if (msgSender.toLowerCase() === senderEmail.toLowerCase()) {
+          lastClientMsgId = validMsgs[i].id;
+          break;
+        }
+      }
+
       return {
-        intent: parsed.intent,
-        standaloneQuestion: String(parsed.standaloneQuestion || latestText).trim()
+        threadId: candidate.id,
+        beneficiaryLabels: [...candidateLabelSet].filter(isBeneficiaryLabel),
+        lastClientMsgId
       };
     }
   } catch (err) {
-    console.warn(`⚠️ [CLASIFICARE PROSPECT] Fallback determinist (${err.message})`);
+    console.warn(`⚠️ [ISTORIC FIRE] Eroare la căutarea firului anterior pentru ${senderEmail}: ${err.message}`);
   }
-
-  return {
-    intent: fallbackClassifyProspect(latestText),
-    standaloneQuestion: latestText.trim()
-  };
-}
-
-async function generateProspectCommercialFallback({
-  subject,
-  question,
-  recentThreadContext,
-  isWhatsAppThread
-}) {
-  const knowledgeContext = getKnowledgeForQuery(`${subject}\n${question}`);
-  const systemInstruction = `Ești Flavius de la Sibotherm și răspunzi unui potențial client nou STRICT la întrebări comerciale (prețuri, ce proiecte/servicii facem, disponibilitate, procedură/primul pas, plată).
-REGULI OBLIGATORII:
-1. Răspunde EXCLUSIV pe baza datelor din contextul documentației Sibotherm primit mai jos. Dacă informația nu există clar în documentație, setează canAnswer = false. Nu inventa prețuri, procente, termene sau linkuri.
-2. Nu include raționamente interne, gânduri preliminare sau introduceri; intră direct în răspuns.
-3. Adresare obligatoriu cu „dvs.”, ton direct, concis, fără semnul exclamării (!), cu ghilimele românești „”.
-4. În replyHtml folosește ancore explicite (<a href="URL_EXACT">Titlu pagină</a>) precedate de „Vă rog, vedeți…”, doar cu URL-uri prezente exact în context.
-5. Pe e-mail normal (${!isWhatsAppThread}), încheie exact cu:
----
-sibotherm.com
-Flavius
-0750400196
-Pe WhatsApp (${isWhatsAppThread}), fără semnătură și replyHtml gol ("").`;
-
-  const response = await callGeminiWithFallback({
-    contents: `SUBIECT: ${subject}\n\nCONTEXT FIR:\n${recentThreadContext || "(fără istoric)"}\n\nÎNTREBARE POTENȚIAL CLIENT:\n${question}\n\n${knowledgeContext}`,
-    config: {
-      systemInstruction,
-      temperature: 0.1,
-      responseMimeType: "application/json",
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          canAnswer: { type: Type.BOOLEAN },
-          replyPlain: { type: Type.STRING },
-          replyHtml: { type: Type.STRING }
-        },
-        required: ["canAnswer", "replyPlain", "replyHtml"]
-      }
-    }
-  });
-
-  return JSON.parse(response.text || "{}");
-}
-
-async function draftProspectRefusal({
-  threadId,
-  lastMsg,
-  senderEmail,
-  subject,
-  isWhatsAppThread,
-  threadLabelSet
-}) {
-  console.log(`🚫 [PROSPECT NEELIGIBIL] Generez răspuns standard pentru ${senderEmail}.`);
-  const bodies = buildDirectCopyPasteBodies(NON_ELIGIBLE_PROSPECT_REPLY, isWhatsAppThread);
-  await gmailHelper.upsertTechnicalDraft(gmail, {
-    threadId,
-    lastMessage: lastMsg,
-    plainBody: bodies.replyPlain,
-    htmlBody: isWhatsAppThread ? "" : bodies.replyHtml,
-    includeSignature: !isWhatsAppThread
-  });
-
-  if (!threadLabelSet || !threadLabelSet.has(NON_CLIENT_LABEL)) {
-    await gmailHelper.applyLabels(gmail, threadId, [NON_CLIENT_LABEL]);
-  }
-
-  console.log(`📝 [CIORNĂ PROSPECT REFUZ] Salvată în Gmail și etichetată „${NON_CLIENT_LABEL}” pentru ${senderEmail} („${subject}”)`);
-  return { status: "prospect_not_eligible", subject };
-}
-
-async function handleNonBeneficiaryThread({
-  threadId,
-  messages,
-  lastMsg,
-  senderEmail,
-  subject,
-  unansweredCombined,
-  isWhatsAppThread,
-  threadLabelSet
-}) {
-  const latestText = unansweredCombined.trim();
-  const recentThreadContext = messages
-    .slice(-5, -1)
-    .filter((m) => !(m.labelIds || []).includes("DRAFT"))
-    .map((m) => {
-      const from = gmailHelper.getHeader(m.payload.headers, "From");
-      const body = stripQuotedReply(repairMojibake(gmailHelper.extractBodyText(m.payload))).slice(0, 600);
-      return `${from}: ${body}`;
-    })
-    .join("\n---\n");
-
-  const { intent, standaloneQuestion } = await classifyProspectIntent({
-    subject,
-    latestText,
-    recentThreadContext
-  });
-
-  if (intent === "NO_QUESTION") {
-    console.log(`ℹ️ [PROSPECT FĂRĂ ÎNTREBARE] ${senderEmail}: mesaj fără solicitare nouă.`);
-    return { status: "prospect_no_question" };
-  }
-
-  if (intent === "INELIGIBLE_TECHNICAL") {
-    return await draftProspectRefusal({
-      threadId,
-      lastMsg,
-      senderEmail,
-      subject,
-      isWhatsAppThread,
-      threadLabelSet
-    });
-  }
-
-  const questionForSibo = standaloneQuestion || latestText || subject;
-  console.log(`💼 [PROSPECT COMERCIAL] Trimit întrebarea către SiboGPT pentru ${senderEmail}: „${questionForSibo}”`);
-
-  const siboData = await querySiboGptSafe({
-    question: questionForSibo,
-    clientProfile: "Potențial client nou (întrebare comercială: prețuri, proiecte/servicii oferite, disponibilitate, procedură sau plată).",
-    subject,
-    retries: 1
-  });
-
-  if (siboData.answer) {
-    if (isSiboImpostorRefusal(siboData.answer)) {
-      return await draftProspectRefusal({
-        threadId,
-        lastMsg,
-        senderEmail,
-        subject,
-        isWhatsAppThread,
-        threadLabelSet
-      });
-    }
-
-    const bodies = buildDirectCopyPasteBodies(siboData.answer, isWhatsAppThread);
-    await gmailHelper.upsertTechnicalDraft(gmail, {
-      threadId,
-      lastMessage: lastMsg,
-      plainBody: bodies.replyPlain,
-      htmlBody: isWhatsAppThread ? "" : bodies.replyHtml,
-      includeSignature: !isWhatsAppThread
-    });
-    console.log(`📝 [CIORNĂ PROSPECT SIBOGPT] Salvată în Gmail pentru ${senderEmail} („${subject}”)`);
-    return { status: "prospect_draft_sibogpt", subject };
-  }
-
-  // Dacă SiboGPT a avut timeout/eroare de rețea pe o întrebare comercială validă,
-  // NU refuzăm clientul cu „Nu putem onora cererea dvs.”, ci încercăm fallback-ul comercial din documentație.
-  try {
-    console.log(`🧠 [PROSPECT FALLBACK] SiboGPT indisponibil, încerc răspuns comercial din baza locală pentru ${senderEmail}...`);
-    const fallback = await generateProspectCommercialFallback({
-      subject,
-      question: questionForSibo,
-      recentThreadContext,
-      isWhatsAppThread
-    });
-
-    if (fallback?.canAnswer && fallback.replyPlain) {
-      await gmailHelper.upsertTechnicalDraft(gmail, {
-        threadId,
-        lastMessage: lastMsg,
-        plainBody: fallback.replyPlain,
-        htmlBody: isWhatsAppThread ? "" : fallback.replyHtml,
-        includeSignature: !isWhatsAppThread
-      });
-      console.log(`📝 [CIORNĂ PROSPECT FALLBACK] Salvată în Gmail pentru ${senderEmail} („${subject}”)`);
-      return { status: "prospect_draft_fallback", subject };
-    }
-  } catch (fallbackErr) {
-    console.warn(`⚠️ [PROSPECT FALLBACK] Eroare Gemini fallback: ${fallbackErr.message}`);
-  }
-
-  console.warn(`⚠️ [PROSPECT AMÂNAT] Nu s-a putut genera ciornă comercială sigură pentru ${senderEmail}; las firul fără refuz.`);
-  return { status: "prospect_commercial_unavailable", subject };
+  return null;
 }
 
 async function callGeminiWithFallback(params) {
@@ -620,21 +483,29 @@ async function callGeminiWithFallback(params) {
   }
 }
 
-async function processThread(threadId) {
+async function processThread(threadId, { force = false } = {}) {
   try {
     const threadRes = await gmail.users.threads.get({ userId: "me", id: threadId, format: "FULL" });
     const messages = threadRes.data.messages || [];
     if (!messages.length) return { status: "empty" };
 
-    const lastMsg = messages[messages.length - 1];
-    if ((lastMsg.labelIds || []).includes("SENT") || (lastMsg.labelIds || []).includes("DRAFT")) {
+    const nonDraftMessages = messages.filter((m) => !(m.labelIds || []).includes("DRAFT"));
+    if (!nonDraftMessages.length) return { status: "only_draft" };
+
+    const lastRealMsg = nonDraftMessages[nonDraftMessages.length - 1];
+    if ((lastRealMsg.labelIds || []).includes("SENT")) {
       return { status: "already_replied" };
     }
 
+    const lastOverallMsg = messages[messages.length - 1];
+    if (!force && (lastOverallMsg.labelIds || []).includes("DRAFT")) {
+      return { status: "already_has_draft" };
+    }
+
     const senderEmail = gmailHelper.parseEmailAddress(
-      gmailHelper.getHeader(lastMsg.payload.headers, "From")
+      gmailHelper.getHeader(lastRealMsg.payload.headers, "From")
     );
-    const subject = repairMojibake(gmailHelper.getHeader(lastMsg.payload.headers, "Subject"));
+    const subject = repairMojibake(gmailHelper.getHeader(lastRealMsg.payload.headers, "Subject"));
     console.log(`🔎 [ANALIZĂ] Verific firul de la ${senderEmail} („${subject}”)...`);
 
     if (gmailHelper.shouldIgnoreSender(senderEmail)) {
@@ -643,7 +514,7 @@ async function processThread(threadId) {
     }
 
     const threadLabelSet = new Set();
-    for (const m of messages) {
+    for (const m of nonDraftMessages) {
       for (const name of gmailHelper.getLabelNames(m.labelIds)) threadLabelSet.add(name);
     }
     if ([...threadLabelSet].some(isSkippedLabel)) {
@@ -651,55 +522,63 @@ async function processThread(threadId) {
       return { status: "skipped_label" };
     }
 
+    const isWhatsAppThread = subject.includes("WhatsApp");
+
+    // 1. Recunoaștere beneficiar: Contact Google + etichete pe fir + istoric fire anterioare
+    const contactName = gmailHelper.getContactByEmail(senderEmail);
+    const hasContactCode = CONTACT_CODE_REGEX.test(contactName);
+    const contactInferredLabels = inferLabelsFromContact(contactName);
+    const currentThreadBeneficiaryLabels = [...threadLabelSet].filter(isBeneficiaryLabel);
+
+    const prevLabels = await gmailHelper.findHistoricalLabelsForSender(gmail, senderEmail);
+    const historicalBeneficiaryLabels = (prevLabels || []).filter(isBeneficiaryLabel);
+
+    const existingMainThread = await findExistingBeneficiaryThread(
+      senderEmail,
+      threadId,
+      isWhatsAppThread
+    );
+
+    const allClientLabels = new Set([
+      ...currentThreadBeneficiaryLabels,
+      ...contactInferredLabels,
+      ...historicalBeneficiaryLabels,
+      ...(existingMainThread?.beneficiaryLabels || [])
+    ]);
+
+    const isExistingBeneficiary = hasContactCode || allClientLabels.size > 0;
+
+    // PASUL 1: Procesăm EXCLUSIV beneficiarii existenți.
+    // (La Pasul 2 vom conecta aici, printr-un modul separat, tratarea non-beneficiarilor).
+    if (!isExistingBeneficiary) {
+      console.log(`ℹ️ [NON-BENEFICIAR - IGNORAT LA PASUL 1] ${senderEmail} nu este beneficiar existent.`);
+      return { status: "non_beneficiary_skipped", senderEmail };
+    }
+
+    // 2. Detectăm dacă beneficiarul NU a respectat răspunsul în firul existent și a deschis un fir nou
+    const openedNewParallelThread =
+      !isWhatsAppThread &&
+      Boolean(existingMainThread) &&
+      nonDraftMessages.length === 1 &&
+      currentThreadBeneficiaryLabels.length === 0;
+
+    if (openedNewParallelThread) {
+      console.log(
+        `⚠️ [FIR NOU PARALEL] Beneficiarul ${senderEmail} a deschis un mail nou în loc să răspundă în firul existent (${existingMainThread.threadId}). Copiez etichetele pe firul nou.`
+      );
+    }
+
+    // Colectăm mesajele beneficiarului rămase fără răspuns (fără DRAFT și fără citatul vechi)
     const unansweredTexts = [];
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const labels = messages[i].labelIds || [];
-      if (labels.includes("SENT")) break;
-      if (labels.includes("DRAFT")) continue;
-      const rawBody = repairMojibake(gmailHelper.extractBodyText(messages[i].payload)).trim();
+    for (let i = nonDraftMessages.length - 1; i >= 0; i--) {
+      if ((nonDraftMessages[i].labelIds || []).includes("SENT")) break;
+      const rawBody = repairMojibake(gmailHelper.extractBodyText(nonDraftMessages[i].payload)).trim();
       const cleanBody = stripQuotedReply(rawBody);
       if (cleanBody) unansweredTexts.unshift(cleanBody);
     }
     const unansweredCombined = unansweredTexts.filter(Boolean).join("\n\n").trim();
-    const isWhatsAppThread = subject.includes("WhatsApp");
 
-    const contactName = gmailHelper.getContactByEmail(senderEmail);
-    const hasContactCode = CONTACT_CODE_REGEX.test(contactName);
-    const contactInferredLabels = inferLabelsFromContact(contactName);
-
-    let historicalBeneficiaryLabels = [];
-    if (![...threadLabelSet].some(isBeneficiaryLabel)) {
-      const prevLabels = await gmailHelper.findHistoricalLabelsForSender(gmail, senderEmail);
-      historicalBeneficiaryLabels = prevLabels.filter(isBeneficiaryLabel);
-    }
-
-    const allClientLabels = new Set([
-      ...[...threadLabelSet].filter(isBeneficiaryLabel),
-      ...contactInferredLabels,
-      ...historicalBeneficiaryLabels
-    ]);
-
-    const isExistingBeneficiary = hasContactCode || allClientLabels.size > 0;
-    if (!isExistingBeneficiary) {
-      return await handleNonBeneficiaryThread({
-        threadId,
-        messages,
-        lastMsg,
-        senderEmail,
-        subject,
-        unansweredCombined,
-        isWhatsAppThread,
-        threadLabelSet
-      });
-    }
-
-    if (!hasAnyQuestionOrRequest(unansweredCombined)) {
-      console.log(`ℹ️ [BENEFICIAR FĂRĂ ÎNTREBARE] ${senderEmail}: mesaj scurt fără solicitare tehnică.`);
-      return { status: "not_technical", reason: "Mesaj fără întrebare tehnică" };
-    }
-
-    const conversationText = messages
-      .filter((m) => !(m.labelIds || []).includes("DRAFT"))
+    const conversationText = nonDraftMessages
       .slice(-6)
       .map((m) => {
         const from = gmailHelper.getHeader(m.payload.headers, "From");
@@ -714,34 +593,39 @@ async function processThread(threadId) {
     const clientProfile = describeClientProfile(contactName, [...allClientLabels]);
     const rawQuestion = `${subject}\n${unansweredCombined}`.trim();
 
-    const siboData = await querySiboGptSafe({
-      question: unansweredCombined || subject,
-      clientProfile,
-      subject,
-      retries: 1
-    });
-
-    if (siboData.answer && !isSiboImpostorRefusal(siboData.answer)) {
-      console.log(`🔌 [SIBOGPT] Răspuns curățat primit (${siboData.source}${siboData.toolName ? ` / ${siboData.toolName}` : ""}).`);
-    }
-
     let result;
 
-    if (siboData.answer && !isSiboImpostorRefusal(siboData.answer)) {
-      const bodies = buildDirectCopyPasteBodies(siboData.answer, isWhatsAppThread);
-      console.log(`📋 [COPY-PASTE] Folosesc direct răspunsul final din SiboGPT (fără blocul de gândire).`);
+    if (!hasAnyQuestionOrRequest(unansweredCombined)) {
       result = {
-        isTechnicalQuestion: true,
+        isTechnicalQuestion: false,
         additionalLabels: [],
-        replyPlain: bodies.replyPlain,
-        replyHtml: bodies.replyHtml,
-        reason: `Răspuns copiat direct din SiboGPT (${siboData.source})`
+        replyPlain: "",
+        replyHtml: "",
+        reason: "Mesaj scurt fără întrebare tehnică"
       };
     } else {
-      const knowledgeContext = getKnowledgeForQuery(rawQuestion);
-      console.log(`🧠 [GEMINI FALLBACK] Generez răspunsul tehnic pentru ${senderEmail}...`);
+      const siboData = await querySiboGptSafe({
+        question: unansweredCombined || subject,
+        clientProfile,
+        subject,
+        retries: 1
+      });
 
-      const systemInstruction = `Ești inginerul de suport tehnic Sibotherm (semnezi ca Flavius) și pregătești ciorne de răspuns pentru beneficiarii existenți.
+      if (siboData.answer && !isSiboImpostorRefusal(siboData.answer)) {
+        const bodies = buildDirectCopyPasteBodies(siboData.answer, isWhatsAppThread);
+        console.log(`📋 [COPY-PASTE] Răspuns tehnic curat preluat din SiboGPT.`);
+        result = {
+          isTechnicalQuestion: true,
+          additionalLabels: [],
+          replyPlain: bodies.replyPlain,
+          replyHtml: bodies.replyHtml,
+          reason: `Răspuns copiat direct din SiboGPT (${siboData.source})`
+        };
+      } else {
+        const knowledgeContext = getKnowledgeForQuery(rawQuestion);
+        console.log(`🧠 [GEMINI FALLBACK] Generez răspunsul tehnic pentru beneficiarul ${senderEmail}...`);
+
+        const systemInstruction = `Ești inginerul de suport tehnic Sibotherm (semnezi ca Flavius) și pregătești ciorne de răspuns pentru beneficiarii existenți.
 REGULI OBLIGATORII:
 1. Analizează mesajele beneficiarului rămase fără răspuns în fir. Dacă nu există nicio întrebare tehnică sau de șantier/exploatare (de ex. doar „Mulțumesc” sau dovadă de plată), setează isTechnicalQuestion = false.
 2. Răspunde EXCLUSIV pe baza informațiilor din BAZA TEHNICĂ VECTORS și ȘABLOANE MAIL, adaptat la echipamentele și serviciile beneficiarului. Nu inventa date, prețuri sau linkuri.
@@ -761,35 +645,41 @@ REGULI OBLIGATORII:
   - Pe fir WhatsApp (${isWhatsAppThread}), scrie și mai scurt, fără semnătură și lasă replyHtml gol ("").
 4. La additionalLabels propune DOAR etichete din lista: ${ASSIGNABLE_PRODUCT_LABELS.join(", ")}, strict dacă rezultă clar din profil/mesaj.`;
 
-      const response = await callGeminiWithFallback({
-        contents: `PROFIL BENEFICIAR:\n${clientProfile}\n\nSUBIECT FIR: ${subject}\n\nMESAJE CLIENT FĂRĂ RĂSPUNS:\n${unansweredCombined}\n\nISTORIC CONVERSAȚIE:\n${conversationText}\n\n${knowledgeContext}`,
-        config: {
-          systemInstruction,
-          temperature: 0.2,
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              isTechnicalQuestion: { type: Type.BOOLEAN },
-              additionalLabels: { type: Type.ARRAY, items: { type: Type.STRING } },
-              replyPlain: { type: Type.STRING },
-              replyHtml: { type: Type.STRING },
-              reason: { type: Type.STRING }
-            },
-            required: ["isTechnicalQuestion", "additionalLabels", "replyPlain", "replyHtml", "reason"]
+        const response = await callGeminiWithFallback({
+          contents: `PROFIL BENEFICIAR:\n${clientProfile}\n\nSUBIECT FIR: ${subject}\n\nMESAJE CLIENT FĂRĂ RĂSPUNS:\n${unansweredCombined}\n\nISTORIC CONVERSAȚIE:\n${conversationText}\n\n${knowledgeContext}`,
+          config: {
+            systemInstruction,
+            temperature: 0.2,
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                isTechnicalQuestion: { type: Type.BOOLEAN },
+                additionalLabels: { type: Type.ARRAY, items: { type: Type.STRING } },
+                replyPlain: { type: Type.STRING },
+                replyHtml: { type: Type.STRING },
+                reason: { type: Type.STRING }
+              },
+              required: ["isTechnicalQuestion", "additionalLabels", "replyPlain", "replyHtml", "reason"]
+            }
           }
-        }
-      });
+        });
 
-      result = JSON.parse(response.text);
+        const jsonMatch = String(response.text || "").match(/\{[\s\S]*\}/);
+        result = JSON.parse(jsonMatch ? jsonMatch[0] : response.text);
+      }
     }
 
+    // 3. Aplicare etichete pe firul curent (inclusiv când beneficiarul nu a răspuns în firul vechi)
     const validExtra = (result.additionalLabels || []).filter((l) =>
       ASSIGNABLE_PRODUCT_LABELS.includes(l)
     );
-    const labelsToEnsure = [...new Set([...allClientLabels, ...validExtra])].filter(
-      (l) => !threadLabelSet.has(l)
-    );
+    const desiredLabels = new Set([...allClientLabels, ...validExtra]);
+    if (openedNewParallelThread && OUT_OF_THREAD_LABEL) {
+      desiredLabels.add(OUT_OF_THREAD_LABEL);
+    }
+
+    const labelsToEnsure = [...desiredLabels].filter((l) => !threadLabelSet.has(l));
     if (labelsToEnsure.length) {
       await gmailHelper.applyLabels(gmail, threadId, labelsToEnsure);
       console.log(`🏷️ [ETICHETE] Aplicat pe firul ${senderEmail}: ${labelsToEnsure.join(", ")}`);
@@ -800,15 +690,50 @@ REGULI OBLIGATORII:
       return { status: "not_technical", reason: result.reason };
     }
 
+    // 4. Salvare ciornă: în firul curent (implicit) SAU în firul deja început (dacă REPLY_IN_EXISTING_THREAD=true)
+    let targetThreadId = threadId;
+    let targetLastMsg = lastRealMsg;
+
+    if (
+      REPLY_IN_EXISTING_THREAD &&
+      openedNewParallelThread &&
+      existingMainThread?.lastClientMsgId
+    ) {
+      try {
+        const fullOldMsg = await gmail.users.messages.get({
+          userId: "me",
+          id: existingMainThread.lastClientMsgId,
+          format: "FULL"
+        });
+        if (fullOldMsg?.data?.payload) {
+          targetThreadId = existingMainThread.threadId;
+          targetLastMsg = fullOldMsg.data;
+          console.log(
+            `🔀 [READUCERE ÎN FIRUL VECHI] Plasez ciorna direct în firul existent ${targetThreadId} pentru ${senderEmail}.`
+          );
+        }
+      } catch (mergeErr) {
+        console.warn(`⚠️ [READUCERE ÎN FIRUL VECHI] Rămân pe firul curent (${mergeErr.message})`);
+      }
+    }
+
     await gmailHelper.upsertTechnicalDraft(gmail, {
-      threadId,
-      lastMessage: lastMsg,
+      threadId: targetThreadId,
+      lastMessage: targetLastMsg,
       plainBody: result.replyPlain,
       htmlBody: isWhatsAppThread ? "" : result.replyHtml,
       includeSignature: !isWhatsAppThread
     });
-    console.log(`📝 [CIORNĂ CREATĂ] Răspuns tehnic salvat în Gmail pentru ${senderEmail} („${subject}”)`);
-    return { status: "draft_created", subject };
+
+    console.log(
+      `📝 [CIORNĂ BENEFICIAR CREATĂ] Salvată în firul ${targetThreadId} pentru ${senderEmail} („${subject}”)`
+    );
+    return {
+      status: "draft_created",
+      subject,
+      threadId: targetThreadId,
+      openedNewParallelThread
+    };
   } catch (err) {
     console.error(`❌ [EROARE FIR]:`, err.message);
     return { status: "error", error: err.message };
@@ -862,7 +787,7 @@ async function pollGmailHistory() {
   }
 }
 
-app.get("/", (_req, res) => res.send("Sibo-AI activ"));
+app.get("/", (_req, res) => res.send("Sibo-AI activ (Pasul 1 - Beneficiari)"));
 
 app.get("/test", async (req, res) => {
   try {
@@ -875,7 +800,7 @@ app.get("/test", async (req, res) => {
     });
     const threadId = list.data.threads?.[0]?.id;
     if (!threadId) return res.status(404).send(`Nu am găsit fir de la ${email}`);
-    const outcome = await processThread(threadId);
+    const outcome = await processThread(threadId, { force: true });
     res.json(outcome);
   } catch (e) {
     res.status(500).json({ error: e.message });
@@ -884,7 +809,7 @@ app.get("/test", async (req, res) => {
 
 const PORT = process.env.PORT || 10000;
 app.listen(PORT, async () => {
-  console.log(`🚀 Sibo-AI pornit pe portul ${PORT}`);
+  console.log(`🚀 Sibo-AI pornit pe portul ${PORT} (Pasul 1: Beneficiari)`);
   const profile = await gmail.users.getProfile({ userId: "me" });
   lastHistoryId = profile.data.historyId;
   await gmailHelper.syncMetadata(oAuth2Client);
