@@ -45,6 +45,19 @@ function repairMojibake(str = "") {
   }
 }
 
+function isThinkingLine(trimmed = "") {
+  return (
+    /^\*{0,2}rezumatul gândurilor/i.test(trimmed) ||
+    /^\*{0,2}calculul costurilor\b/i.test(trimmed) ||
+    /^\*{0,2}echilibrarea termică\b/i.test(trimmed) ||
+    /^analizez cererea\b/i.test(trimmed) ||
+    /^am în vedere\b/i.test(trimmed) ||
+    /^respect regulile\b/i.test(trimmed) ||
+    /^identific două variante\b/i.test(trimmed) ||
+    /^pentru a nu manipula\b/i.test(trimmed)
+  );
+}
+
 function stripThinkingSummary(text = "") {
   const lines = String(text || "").replace(/\r\n/g, "\n").split("\n");
   const filtered = [];
@@ -53,10 +66,7 @@ function stripThinkingSummary(text = "") {
   for (const line of lines) {
     const trimmed = line.trim();
 
-    if (
-      /^\*{0,2}rezumatul gândurilor/i.test(trimmed) ||
-      /^\*{0,2}calculul costurilor\b/i.test(trimmed)
-    ) {
+    if (isThinkingLine(trimmed)) {
       skippingBlock = true;
       continue;
     }
@@ -69,7 +79,8 @@ function stripThinkingSummary(text = "") {
       if (
         /^[-*•]\s+/.test(trimmed) ||
         /^pentru suprafața analizată\b/i.test(trimmed) ||
-        /^în varianta [ab]\b/i.test(trimmed)
+        /^în varianta [ab]\b/i.test(trimmed) ||
+        isThinkingLine(trimmed)
       ) {
         continue;
       }
@@ -418,7 +429,7 @@ async function processThread(threadId) {
       const knowledgeContext = getKnowledgeForQuery(rawQuestion);
       console.log(`🧠 [GEMINI FALLBACK] Generez răspunsul tehnic pentru ${senderEmail}...`);
 
-const systemInstruction = `Ești inginerul de suport tehnic Sibotherm (semnezi ca Flavius) și pregătești ciorne de răspuns pentru beneficiarii existenți.
+      const systemInstruction = `Ești inginerul de suport tehnic Sibotherm (semnezi ca Flavius) și pregătești ciorne de răspuns pentru beneficiarii existenți.
 REGULI OBLIGATORII:
 1. Analizează mesajele beneficiarului rămase fără răspuns în fir. Dacă nu există nicio întrebare tehnică sau de șantier/exploatare (de ex. doar „Mulțumesc” sau dovadă de plată), setează isTechnicalQuestion = false.
 2. Răspunde EXCLUSIV pe baza informațiilor din BAZA TEHNICĂ VECTORS și ȘABLOANE MAIL, adaptat la echipamentele și serviciile beneficiarului. Nu inventa date, prețuri sau linkuri.
