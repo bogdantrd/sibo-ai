@@ -53,7 +53,10 @@ function stripThinkingSummary(text = "") {
   for (const line of lines) {
     const trimmed = line.trim();
 
-    if (/^\*{0,2}rezumatul gândurilor/i.test(trimmed)) {
+    if (
+      /^\*{0,2}rezumatul gândurilor/i.test(trimmed) ||
+      /^\*{0,2}calculul costurilor\b/i.test(trimmed)
+    ) {
       skippingBlock = true;
       continue;
     }
@@ -63,7 +66,11 @@ function stripThinkingSummary(text = "") {
         skippingBlock = false;
         continue;
       }
-      if (/^[-*•]\s+/.test(trimmed)) {
+      if (
+        /^[-*•]\s+/.test(trimmed) ||
+        /^pentru suprafața analizată\b/i.test(trimmed) ||
+        /^în varianta [ab]\b/i.test(trimmed)
+      ) {
         continue;
       }
       skippingBlock = false;
