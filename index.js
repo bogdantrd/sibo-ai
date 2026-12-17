@@ -3,11 +3,9 @@ const express = require("express");
 const { google } = require("googleapis");
 const { GoogleGenAI, Type } = require("@google/genai");
 const {
-  ASSIGNABLE_PRODUCT_LABELS,
   CONTACT_CODE_REGEX,
   isBeneficiaryLabel,
   isSkippedLabel,
-  inferLabelsFromContact,
   describeClientProfile
 } = require("./labels");
 const { refreshKnowledge, getKnowledgeForQuery } = require("./knowledge");
@@ -125,7 +123,6 @@ function stripThinkingDeterministic(input = "") {
     .replace(/<thought\b[^>]*>[\s\S]*?<\/thought>/gi, "")
     .replace(/<reasoning\b[^>]*>[\s\S]*?<\/reasoning>/gi, "")
     .replace(/\[thought\][\s\S]*?\[\/thought\]/gi, "")
-    // Dacă un titlu bold (**Titlu**) este lipit cu un singur \n de paragraful următor, îl separăm
     .replace(/^(\*\*[^*\n]{3,180}\*\*)\n(?!\n)/, "$1\n\n")
     .trim();
 
@@ -138,7 +135,6 @@ function stripThinkingDeterministic(input = "") {
 
   if (paragraphs.length <= 1) return clean;
 
-  // 1. Dacă apar două încheieri cu „Vă rog, vedeți...” (prima din rezumatul gândirii, a doua din răspunsul final)
   const seeIndices = [];
   for (let i = 0; i < paragraphs.length; i++) {
     if (/vă rog,\s*vedeți\b/i.test(paragraphs[i])) {
@@ -157,12 +153,10 @@ function stripThinkingDeterministic(input = "") {
     }
   }
 
-  // 2. Elimină toate paragrafele de la început care conțin expresii explicite de gândire/meta-analiză
   while (paragraphs.length > 1 && META_THINKING_RX.test(paragraphs[0])) {
     paragraphs.shift();
   }
 
-  // 3. Elimină titlul bold de început (**Titlu**) + paragrafele-rezumat ale gândirii care sunt reluate în răspunsul final
   if (paragraphs.length >= 2 && /^\*\*[^*\n]{3,180}\*\*$/.test(paragraphs[0])) {
     const restAfterTitle = paragraphs.slice(1).join("\n\n");
     if (
@@ -170,21 +164,20 @@ function stripThinkingDeterministic(input = "") {
       !/<a\s+href=/i.test(paragraphs[1]) &&
       computeWordOverlapRatio(paragraphs[1], paragraphs.slice(2).join("\n\n")) >= 0.45
     ) {
-      paragraphs.shift(); // scoate titlul bold
+      paragraphs.shift();
       while (
         paragraphs.length > 1 &&
         !/<a\s+href=/i.test(paragraphs[0]) &&
         !/^vă rog,\s*vedeți\b/i.test(paragraphs[1]) &&
         computeWordOverlapRatio(paragraphs[0], paragraphs.slice(1).join("\n\n")) >= 0.45
       ) {
-        paragraphs.shift(); // scoate paragrafele-rezumat duplicate
+        paragraphs.shift();
       }
     } else if (/<a\s+href=/i.test(restAfterTitle) && META_THINKING_RX.test(paragraphs[0])) {
       paragraphs.shift();
     }
   }
 
-  // 4. Chiar și fără titlu bold: dacă primul paragraf nu are link HTML și este repetat aproape integral (>58%) în paragrafele următoare
   while (
     paragraphs.length >= 2 &&
     !/<a\s+href=/i.test(paragraphs[0]) &&
@@ -415,16 +408,22 @@ function hasAnyQuestionOrRequest(text = "") {
   return cleaned.replace(/\s+/g, " ").length >= 12;
 }
 
-async function findExistingBeneficiaryThread(senderEmail, currentThreadId, isWhatsAppThread) {
-  if (isWhatsAppThread) return null;
+// Caută DOAR în firele active (fără Trash/Spam) ale aceluiași expeditor și preia
+// strict etichetele de beneficiar de pe cel mai recent fir deja etichetat al clientului.
+async function findLatestBeneficiaryContext(senderEmail, currentThreadId, isWhatsAppThread) {
   try {
     const res = await gmail.users.threads.list({
       userId: "me",
-      q: `from:${senderEmail} -subject:SMSForwarder -subject:WhatsApp`,
+      q: `from:${senderEmail} -in:trash -in:spam -subject:SMSForwarder`,
       maxResults: 10
     });
     const otherThreads = (res.data.threads || []).filter((t) => t.id && t.id !== currentThreadId);
-    if (!otherThreads.length) return null;
+    if (!otherThreads.length) {
+      return { latestBeneficiaryLabels: [], existingEmailThread: null };
+    }
+
+    let latestBeneficiaryLabels = null;
+    let existingEmailThread = null;
 
     for (const candidate of otherThreads) {
       const tRes = await gmail.users.threads.get({
@@ -434,7 +433,10 @@ async function findExistingBeneficiaryThread(senderEmail, currentThreadId, isWha
         metadataHeaders: ["From", "Subject", "Date"]
       });
       const validMsgs = (tRes.data.messages || []).filter(
-        (m) => !(m.labelIds || []).includes("DRAFT") && !(m.labelIds || []).includes("TRASH")
+        (m) =>
+          !(m.labelIds || []).includes("DRAFT") &&
+          !(m.labelIds || []).includes("TRASH") &&
+          !(m.labelIds || []).includes("SPAM")
       );
       if (!validMsgs.length) continue;
 
@@ -446,28 +448,54 @@ async function findExistingBeneficiaryThread(senderEmail, currentThreadId, isWha
       }
       if ([...candidateLabelSet].some(isSkippedLabel)) continue;
 
-      // Căutăm ultimul mesaj trimis chiar de beneficiar în acel fir (pentru To / In-Reply-To corecte)
-      let lastClientMsgId = null;
-      for (let i = validMsgs.length - 1; i >= 0; i--) {
-        const msgSender = gmailHelper.parseEmailAddress(
-          gmailHelper.getHeader(validMsgs[i].payload?.headers || [], "From")
-        );
-        if (msgSender.toLowerCase() === senderEmail.toLowerCase()) {
-          lastClientMsgId = validMsgs[i].id;
-          break;
-        }
+      const candidateBeneficiaryLabels = [...candidateLabelSet].filter(isBeneficiaryLabel);
+
+      if (!latestBeneficiaryLabels && candidateBeneficiaryLabels.length > 0) {
+        latestBeneficiaryLabels = candidateBeneficiaryLabels;
       }
 
-      return {
-        threadId: candidate.id,
-        beneficiaryLabels: [...candidateLabelSet].filter(isBeneficiaryLabel),
-        lastClientMsgId
-      };
+      const firstSubject = repairMojibake(
+        gmailHelper.getHeader(validMsgs[0].payload?.headers || [], "Subject")
+      );
+      const candidateIsWhatsApp = firstSubject.includes("WhatsApp");
+
+      if (
+        !isWhatsAppThread &&
+        !candidateIsWhatsApp &&
+        !existingEmailThread &&
+        candidateBeneficiaryLabels.length > 0
+      ) {
+        let lastClientMsgId = null;
+        for (let i = validMsgs.length - 1; i >= 0; i--) {
+          const msgSender = gmailHelper.parseEmailAddress(
+            gmailHelper.getHeader(validMsgs[i].payload?.headers || [], "From")
+          );
+          if (msgSender.toLowerCase() === senderEmail.toLowerCase()) {
+            lastClientMsgId = validMsgs[i].id;
+            break;
+          }
+        }
+
+        existingEmailThread = {
+          threadId: candidate.id,
+          beneficiaryLabels: candidateBeneficiaryLabels,
+          lastClientMsgId
+        };
+      }
+
+      if (latestBeneficiaryLabels && (isWhatsAppThread || existingEmailThread)) {
+        break;
+      }
     }
+
+    return {
+      latestBeneficiaryLabels: latestBeneficiaryLabels || [],
+      existingEmailThread
+    };
   } catch (err) {
     console.warn(`⚠️ [ISTORIC FIRE] Eroare la căutarea firului anterior pentru ${senderEmail}: ${err.message}`);
+    return { latestBeneficiaryLabels: [], existingEmailThread: null };
   }
-  return null;
 }
 
 async function callGeminiWithFallback(params) {
@@ -524,51 +552,52 @@ async function processThread(threadId, { force = false } = {}) {
 
     const isWhatsAppThread = subject.includes("WhatsApp");
 
-    // 1. Recunoaștere beneficiar: Contact Google + etichete pe fir + istoric fire anterioare
+    // 1. Recunoaștere beneficiar: cod în Google Contacts SAU etichete reale deja existente în Gmail
+    // (fără deduceri din numele contactului și fără etichete ghicite din text)
     const contactName = gmailHelper.getContactByEmail(senderEmail);
     const hasContactCode = CONTACT_CODE_REGEX.test(contactName);
-    const contactInferredLabels = inferLabelsFromContact(contactName);
     const currentThreadBeneficiaryLabels = [...threadLabelSet].filter(isBeneficiaryLabel);
 
-    const prevLabels = await gmailHelper.findHistoricalLabelsForSender(gmail, senderEmail);
-    const historicalBeneficiaryLabels = (prevLabels || []).filter(isBeneficiaryLabel);
+    let latestHistoricalLabels = [];
+    let existingEmailThread = null;
 
-    const existingMainThread = await findExistingBeneficiaryThread(
-      senderEmail,
-      threadId,
-      isWhatsAppThread
-    );
+    // Căutăm în firele anterioare DOAR când firul curent nu are deja etichete de beneficiar
+    if (currentThreadBeneficiaryLabels.length === 0) {
+      const historyCtx = await findLatestBeneficiaryContext(
+        senderEmail,
+        threadId,
+        isWhatsAppThread
+      );
+      latestHistoricalLabels = historyCtx.latestBeneficiaryLabels;
+      existingEmailThread = historyCtx.existingEmailThread;
+    }
 
-    const allClientLabels = new Set([
-      ...currentThreadBeneficiaryLabels,
-      ...contactInferredLabels,
-      ...historicalBeneficiaryLabels,
-      ...(existingMainThread?.beneficiaryLabels || [])
-    ]);
+    const clientLabels =
+      currentThreadBeneficiaryLabels.length > 0
+        ? currentThreadBeneficiaryLabels
+        : latestHistoricalLabels;
 
-    const isExistingBeneficiary = hasContactCode || allClientLabels.size > 0;
+    const isExistingBeneficiary = hasContactCode || clientLabels.length > 0;
 
     // PASUL 1: Procesăm EXCLUSIV beneficiarii existenți.
-    // (La Pasul 2 vom conecta aici, printr-un modul separat, tratarea non-beneficiarilor).
     if (!isExistingBeneficiary) {
       console.log(`ℹ️ [NON-BENEFICIAR - IGNORAT LA PASUL 1] ${senderEmail} nu este beneficiar existent.`);
       return { status: "non_beneficiary_skipped", senderEmail };
     }
 
-    // 2. Detectăm dacă beneficiarul NU a respectat răspunsul în firul existent și a deschis un fir nou
+    // 2. Detectăm dacă beneficiarul a deschis un fir nou paralel (fără etichete pe firul nou)
     const openedNewParallelThread =
       !isWhatsAppThread &&
-      Boolean(existingMainThread) &&
-      nonDraftMessages.length === 1 &&
-      currentThreadBeneficiaryLabels.length === 0;
+      currentThreadBeneficiaryLabels.length === 0 &&
+      Boolean(existingEmailThread) &&
+      nonDraftMessages.length === 1;
 
     if (openedNewParallelThread) {
       console.log(
-        `⚠️ [FIR NOU PARALEL] Beneficiarul ${senderEmail} a deschis un mail nou în loc să răspundă în firul existent (${existingMainThread.threadId}). Copiez etichetele pe firul nou.`
+        `⚠️ [FIR NOU PARALEL] Beneficiarul ${senderEmail} a deschis un mail nou în loc să răspundă în firul existent (${existingEmailThread.threadId}). Copiez strict etichetele deja avute: ${clientLabels.join(", ")}`
       );
     }
 
-    // Colectăm mesajele beneficiarului rămase fără răspuns (fără DRAFT și fără citatul vechi)
     const unansweredTexts = [];
     for (let i = nonDraftMessages.length - 1; i >= 0; i--) {
       if ((nonDraftMessages[i].labelIds || []).includes("SENT")) break;
@@ -590,7 +619,7 @@ async function processThread(threadId, { force = false } = {}) {
       })
       .join("\n\n---\n\n");
 
-    const clientProfile = describeClientProfile(contactName, [...allClientLabels]);
+    const clientProfile = describeClientProfile(contactName, clientLabels);
     const rawQuestion = `${subject}\n${unansweredCombined}`.trim();
 
     let result;
@@ -598,7 +627,6 @@ async function processThread(threadId, { force = false } = {}) {
     if (!hasAnyQuestionOrRequest(unansweredCombined)) {
       result = {
         isTechnicalQuestion: false,
-        additionalLabels: [],
         replyPlain: "",
         replyHtml: "",
         reason: "Mesaj scurt fără întrebare tehnică"
@@ -616,7 +644,6 @@ async function processThread(threadId, { force = false } = {}) {
         console.log(`📋 [COPY-PASTE] Răspuns tehnic curat preluat din SiboGPT.`);
         result = {
           isTechnicalQuestion: true,
-          additionalLabels: [],
           replyPlain: bodies.replyPlain,
           replyHtml: bodies.replyHtml,
           reason: `Răspuns copiat direct din SiboGPT (${siboData.source})`
@@ -642,8 +669,7 @@ REGULI OBLIGATORII:
      sibotherm.com
      Flavius
      0750400196
-  - Pe fir WhatsApp (${isWhatsAppThread}), scrie și mai scurt, fără semnătură și lasă replyHtml gol ("").
-4. La additionalLabels propune DOAR etichete din lista: ${ASSIGNABLE_PRODUCT_LABELS.join(", ")}, strict dacă rezultă clar din profil/mesaj.`;
+  - Pe fir WhatsApp (${isWhatsAppThread}), scrie și mai scurt, fără semnătură și lasă replyHtml gol ("").`;
 
         const response = await callGeminiWithFallback({
           contents: `PROFIL BENEFICIAR:\n${clientProfile}\n\nSUBIECT FIR: ${subject}\n\nMESAJE CLIENT FĂRĂ RĂSPUNS:\n${unansweredCombined}\n\nISTORIC CONVERSAȚIE:\n${conversationText}\n\n${knowledgeContext}`,
@@ -655,12 +681,11 @@ REGULI OBLIGATORII:
               type: Type.OBJECT,
               properties: {
                 isTechnicalQuestion: { type: Type.BOOLEAN },
-                additionalLabels: { type: Type.ARRAY, items: { type: Type.STRING } },
                 replyPlain: { type: Type.STRING },
                 replyHtml: { type: Type.STRING },
                 reason: { type: Type.STRING }
               },
-              required: ["isTechnicalQuestion", "additionalLabels", "replyPlain", "replyHtml", "reason"]
+              required: ["isTechnicalQuestion", "replyPlain", "replyHtml", "reason"]
             }
           }
         });
@@ -670,19 +695,20 @@ REGULI OBLIGATORII:
       }
     }
 
-    // 3. Aplicare etichete pe firul curent (inclusiv când beneficiarul nu a răspuns în firul vechi)
-    const validExtra = (result.additionalLabels || []).filter((l) =>
-      ASSIGNABLE_PRODUCT_LABELS.includes(l)
-    );
-    const desiredLabels = new Set([...allClientLabels, ...validExtra]);
-    if (openedNewParallelThread && OUT_OF_THREAD_LABEL) {
-      desiredLabels.add(OUT_OF_THREAD_LABEL);
+    // 3. Aplicăm etichete DOAR dacă firul curent nu avea etichete de beneficiar (clientul a deschis fir nou),
+    // copiind strict etichetele pe care clientul le avea deja pe ultimul său fir etichetat.
+    const desiredLabels = new Set();
+    if (currentThreadBeneficiaryLabels.length === 0) {
+      for (const lbl of clientLabels) desiredLabels.add(lbl);
+      if (openedNewParallelThread && OUT_OF_THREAD_LABEL) {
+        desiredLabels.add(OUT_OF_THREAD_LABEL);
+      }
     }
 
     const labelsToEnsure = [...desiredLabels].filter((l) => !threadLabelSet.has(l));
     if (labelsToEnsure.length) {
       await gmailHelper.applyLabels(gmail, threadId, labelsToEnsure);
-      console.log(`🏷️ [ETICHETE] Aplicat pe firul ${senderEmail}: ${labelsToEnsure.join(", ")}`);
+      console.log(`🏷️ [ETICHETE] Copiat pe firul ${senderEmail}: ${labelsToEnsure.join(", ")}`);
     }
 
     if (!result.isTechnicalQuestion) {
@@ -697,16 +723,16 @@ REGULI OBLIGATORII:
     if (
       REPLY_IN_EXISTING_THREAD &&
       openedNewParallelThread &&
-      existingMainThread?.lastClientMsgId
+      existingEmailThread?.lastClientMsgId
     ) {
       try {
         const fullOldMsg = await gmail.users.messages.get({
           userId: "me",
-          id: existingMainThread.lastClientMsgId,
+          id: existingEmailThread.lastClientMsgId,
           format: "FULL"
         });
         if (fullOldMsg?.data?.payload) {
-          targetThreadId = existingMainThread.threadId;
+          targetThreadId = existingEmailThread.threadId;
           targetLastMsg = fullOldMsg.data;
           console.log(
             `🔀 [READUCERE ÎN FIRUL VECHI] Plasez ciorna direct în firul existent ${targetThreadId} pentru ${senderEmail}.`
