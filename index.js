@@ -6,6 +6,7 @@ const {
   CONTACT_CODE_REGEX,
   isBeneficiaryLabel,
   isSkippedLabel,
+  detectColleagueLabelFromSentText,
   describeClientProfile
 } = require("./labels");
 const { refreshKnowledge, getKnowledgeForQuery } = require("./knowledge");
@@ -55,9 +56,11 @@ function stripQuotedReply(text = "") {
   let raw = String(text || "").replace(/\r\n/g, "\n");
 
   const quoteSplitPatterns = [
+    /\n[^\n]{5,220}?\ba scris:\s*(?:\n|$)/i,
+    /\nOn\s+[^\n]{5,220}?\bwrote:\s*(?:\n|$)/i,
     /\nOn\s+[\s\S]{5,250}?wrote:\s*\n/i,
     /\n(?:În|Pe)\s+[\s\S]{5,250}?a scris:\s*\n/i,
-    /\n-{2,}\s*(?:Original Message|Mesaj original|Forwarded message)\s*-{2,}/i,
+    /\n-{2,}\s*(?:Original Message|Mesaj original|Forwarded message|Mesaj redirecționat)\s*-{2,}/i,
     /\n(?:From|De la):\s+[^\n]+\n(?:Sent|Date|Trimis|Data):\s+/i
   ];
 
@@ -408,8 +411,6 @@ function hasAnyQuestionOrRequest(text = "") {
   return cleaned.replace(/\s+/g, " ").length >= 12;
 }
 
-// Caută DOAR în firele active (fără Trash/Spam) ale aceluiași expeditor și preia
-// strict etichetele de beneficiar de pe cel mai recent fir deja etichetat al clientului.
 async function findLatestBeneficiaryContext(senderEmail, currentThreadId, isWhatsAppThread) {
   try {
     const res = await gmail.users.threads.list({
@@ -550,10 +551,25 @@ async function processThread(threadId, { force = false } = {}) {
       return { status: "skipped_label" };
     }
 
+    // Verificăm cine a semnat ultimul nostru mail trimis (SENT) din acest fir
+    const lastRealMsgLabelSet = new Set(gmailHelper.getLabelNames(lastRealMsg.labelIds));
+    let lastSentMsg = null;
+    for (let i = nonDraftMessages.length - 1; i >= 0; i--) {
+      if ((nonDraftMessages[i].labelIds || []).includes("SENT")) {
+        lastSentMsg = nonDraftMessages[i];
+        break;
+      }
+    }
+
+    let replyColleagueLabel = null;
+    if (lastSentMsg) {
+      const sentBody = repairMojibake(gmailHelper.extractBodyText(lastSentMsg.payload));
+      replyColleagueLabel = detectColleagueLabelFromSentText(sentBody);
+    }
+
     const isWhatsAppThread = subject.includes("WhatsApp");
 
     // 1. Recunoaștere beneficiar: cod în Google Contacts SAU etichete reale deja existente în Gmail
-    // (fără deduceri din numele contactului și fără etichete ghicite din text)
     const contactName = gmailHelper.getContactByEmail(senderEmail);
     const hasContactCode = CONTACT_CODE_REGEX.test(contactName);
     const currentThreadBeneficiaryLabels = [...threadLabelSet].filter(isBeneficiaryLabel);
@@ -561,7 +577,6 @@ async function processThread(threadId, { force = false } = {}) {
     let latestHistoricalLabels = [];
     let existingEmailThread = null;
 
-    // Căutăm în firele anterioare DOAR când firul curent nu are deja etichete de beneficiar
     if (currentThreadBeneficiaryLabels.length === 0) {
       const historyCtx = await findLatestBeneficiaryContext(
         senderEmail,
@@ -579,10 +594,19 @@ async function processThread(threadId, { force = false } = {}) {
 
     const isExistingBeneficiary = hasContactCode || clientLabels.length > 0;
 
-    // PASUL 1: Procesăm EXCLUSIV beneficiarii existenți.
+    // PASUL 1: Dacă nu este beneficiar existent, nu generăm ciornă tehnică,
+    // dar aplicăm eticheta colegului (#Fl) dacă a răspuns la un mail semnat de Flavius.
     if (!isExistingBeneficiary) {
+      if (replyColleagueLabel && !lastRealMsgLabelSet.has(replyColleagueLabel)) {
+        try {
+          await gmailHelper.applyLabels(gmail, threadId, [replyColleagueLabel]);
+          console.log(`🏷️ [ETICHETĂ COLEG] Aplicat ${replyColleagueLabel} pe firul ${senderEmail}`);
+        } catch (lblErr) {
+          console.warn(`⚠️ [ETICHETĂ COLEG] Nu s-a putut aplica ${replyColleagueLabel}: ${lblErr.message}`);
+        }
+      }
       console.log(`ℹ️ [NON-BENEFICIAR - IGNORAT LA PASUL 1] ${senderEmail} nu este beneficiar existent.`);
-      return { status: "non_beneficiary_skipped", senderEmail };
+      return { status: "non_beneficiary_skipped", senderEmail, colleagueLabel: replyColleagueLabel };
     }
 
     // 2. Detectăm dacă beneficiarul a deschis un fir nou paralel (fără etichete pe firul nou)
@@ -695,20 +719,31 @@ REGULI OBLIGATORII:
       }
     }
 
-    // 3. Aplicăm etichete DOAR dacă firul curent nu avea etichete de beneficiar (clientul a deschis fir nou),
-    // copiind strict etichetele pe care clientul le avea deja pe ultimul său fir etichetat.
-    const desiredLabels = new Set();
+    // 3. Aplicare etichete:
+    // - #Fl (sau alt coleg) dacă ultimul nostru mail SENT din fir a fost semnat de acel coleg;
+    // - etichetele existente ale beneficiarului DOAR dacă firul curent nu avea deja etichete de beneficiar.
+    const labelsToApply = new Set();
+
+    if (replyColleagueLabel && !lastRealMsgLabelSet.has(replyColleagueLabel)) {
+      labelsToApply.add(replyColleagueLabel);
+    }
+
     if (currentThreadBeneficiaryLabels.length === 0) {
-      for (const lbl of clientLabels) desiredLabels.add(lbl);
-      if (openedNewParallelThread && OUT_OF_THREAD_LABEL) {
-        desiredLabels.add(OUT_OF_THREAD_LABEL);
+      for (const lbl of clientLabels) {
+        if (!threadLabelSet.has(lbl)) labelsToApply.add(lbl);
+      }
+      if (
+        openedNewParallelThread &&
+        OUT_OF_THREAD_LABEL &&
+        !threadLabelSet.has(OUT_OF_THREAD_LABEL)
+      ) {
+        labelsToApply.add(OUT_OF_THREAD_LABEL);
       }
     }
 
-    const labelsToEnsure = [...desiredLabels].filter((l) => !threadLabelSet.has(l));
-    if (labelsToEnsure.length) {
-      await gmailHelper.applyLabels(gmail, threadId, labelsToEnsure);
-      console.log(`🏷️ [ETICHETE] Copiat pe firul ${senderEmail}: ${labelsToEnsure.join(", ")}`);
+    if (labelsToApply.size > 0) {
+      await gmailHelper.applyLabels(gmail, threadId, [...labelsToApply]);
+      console.log(`🏷️ [ETICHETE] Aplicat pe firul ${senderEmail}: ${[...labelsToApply].join(", ")}`);
     }
 
     if (!result.isTechnicalQuestion) {
@@ -758,6 +793,7 @@ REGULI OBLIGATORII:
       status: "draft_created",
       subject,
       threadId: targetThreadId,
+      colleagueLabel: replyColleagueLabel,
       openedNewParallelThread
     };
   } catch (err) {
