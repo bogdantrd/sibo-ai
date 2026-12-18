@@ -14,14 +14,28 @@ const MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024; // 8 MB per fișier
 const MAX_TOTAL_BYTES = 14 * 1024 * 1024;
 const MAX_PAYMENT_ATTACHMENTS = 4;
 
+// Excludem folderele generice din șabloane (ex.: Poze montaj distribuitor)
+const GENERIC_SHARED_FOLDER_IDS = new Set([
+  "1xo7iRhBMd0j_fvHdB8oHgeLeTMlBoLoI"
+]);
+
 const PAYMENT_TEXT_HINT_RX =
   /\b(plat[aăe]|pl[ăa]tit\w*|pl[ăa]ți\w*|achitat\w*|virat\w*|virament\w*|transfer\w*|ordin\s+de\s+plat[ăa]|op\b|op-ul\b|dovad[aă]|confirmare\w*\s+pl[ăa]t\w*|chitan[țt]\w*|extras\w*|tranzac[țt]i\w*|factur\w*|revolut|home\s*bank|bt\s*pay)\b/i;
+
+const CLEAR_COMPLETED_PAYMENT_RX =
+  /\b(achitat|am\s+pl[ăa]tit|pl[ăa]tit\s+factura|am\s+efectuat\s+pl[ăa][țt]i\w*|dovada\s+pl[ăa][țt]ii|confirmarea\s+pl[ăa][țt]ii|ata[șs]ez\s+op\b|ata[șs]at\s+op\b|ordin(?:ul)?\s+de\s+plat[ăa])\b/i;
+
+const FUTURE_OR_UNPAID_RX =
+  /\b(voi\s+pl[ăa]ti|vom\s+pl[ăa]ti|voi\s+achita|o\s+s[ăa]\s+pl[ăa]t\w*|o\s+s[ăa]\s+achit\w*|pl[ăa]tesc\s+m[âa]ine|achit\s+m[âa]ine|achit\s+cash|pl[ăa]tesc\s+cash|c[âa]t\s+este\s+de\s+plat[ăa]|trimite[țt]i\s+factura|a[șs]tept\s+factura)\b/i;
 
 const SENT_INVOICE_HINT_RX =
   /(factura\s+dvs|facturile\s+dvs|ata[șs][aă]m\s+factura|ata[șs]at\s+factura|trimitem\s+factura|descriere\s+plat[ăa]|link\s+de\s+plat[ăa]|valoare:\s*\d|ro\d{2}[a-z]{4}\d{10,}|\b(therm|spl0|optim\d|work\d|design\d)\d*\b)/i;
 
 const ALREADY_THANKED_PAYMENT_RX =
   /(mul[țt]umim\s+(mult\s+)?pentru\s+plata|suntem\s+recunosc[ăa]tori\s+pentru\s+plata)/i;
+
+const MOBILE_SIGNATURE_LINES_RX =
+  /^[ \t]*(?:Yahoo Mail:\s*(?:Search,\s*organi[sz]e,\s*conquer|C[ăa]uta[țt]i,\s*organiza[țt]i,\s*cuceri[țt]i).*|Sent from (?:Yahoo Mail|my iPhone|my iPad|my Galaxy|Samsung\b|Outlook\b).*|Trimis (?:de pe|din) (?:iPhone|iPad|Yahoo Mail|Samsung|Android|Outlook|telefonul).*|Get Outlook for (?:iOS|Android).*)$/gim;
 
 const TABLE_OPEN_HTML =
   '<div dir="ltr"><table cellspacing="0" cellpadding="0" dir="ltr" style="table-layout:fixed;font-size:10pt;font-family:Arial,sans-serif;width:0px"><colgroup><col width="600"></colgroup><tbody>';
@@ -49,6 +63,34 @@ function escapeHtml(text = "") {
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;");
+}
+
+function cleanClientPaymentText(text = "") {
+  let raw = repairMojibake(String(text || "")).replace(/\r\n/g, "\n");
+
+  const quoteSplitPatterns = [
+    /(?:^|\n)[ \t]*On\s+[\s\S]{5,320}?\bwrote:\s*(?:\n|$)/i,
+    /(?:^|\n)[ \t]*(?:În|Pe|La)\s+[\s\S]{5,320}?\ba scris:\s*(?:\n|$)/i,
+    /(?:^|\n)[ \t]*[^\n]{5,240}?\ba scris:\s*(?:\n|$)/i,
+    /(?:^|\n)[ \t]*-{2,}\s*(?:Original Message|Mesaj original|Forwarded message|Mesaj redirecționat)\s*-{2,}/i,
+    /(?:^|\n)[ \t]*(?:From|De la|Expeditor):\s+[^\n]+\n[ \t]*(?:Sent|Date|Trimis|Data|To|Către):\s+/i
+  ];
+
+  for (const rx of quoteSplitPatterns) {
+    const match = rx.exec(raw);
+    if (match) {
+      raw = raw.slice(0, match.index);
+    }
+  }
+
+  raw = raw.replace(MOBILE_SIGNATURE_LINES_RX, "");
+
+  return raw
+    .split("\n")
+    .filter((line) => !line.trim().startsWith(">"))
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
 }
 
 function extractEmailsFromText(text = "") {
@@ -93,8 +135,10 @@ function normalizeDriveFolderUrl(folderId = "", webViewLink = "") {
 
 function pickBestClientFolder(folders = [], email = "") {
   const targetEmail = String(email || "").toLowerCase();
-  const matching = folders.filter((f) =>
-    String(f.name || "").toLowerCase().includes(targetEmail)
+  const matching = folders.filter(
+    (f) =>
+      !GENERIC_SHARED_FOLDER_IDS.has(f.id) &&
+      String(f.name || "").toLowerCase().includes(targetEmail)
   );
   if (!matching.length) return null;
 
@@ -102,7 +146,7 @@ function pickBestClientFolder(folders = [], email = "") {
   const atPrefixFolder = matching.find((f) => String(f.name || "").trim().startsWith("@"));
   if (atPrefixFolder) return atPrefixFolder;
 
-  // Prioritatea 2: dosar care conține @ înaintea adresei sau cod de proiect/lucrare (P26, LP26, LPdC26...)
+  // Prioritatea 2: dosar cu cod de proiect/lucrare (P26, LP26, LPdC26...)
   const codedFolder = matching.find((f) =>
     /^(?:@|\s*(?:LPdC|LP|L|P|PdC|PS|PM|VBpdc)\d{2})\b/i.test(String(f.name || "").trim())
   );
@@ -111,7 +155,6 @@ function pickBestClientFolder(folders = [], email = "") {
   return matching[0];
 }
 
-// Caută în Google Drive dosarul clientului ("@ mail_om oraș pdc"), cu fallback pe linkul din fir
 async function findClientDriveFolderUrl({
   auth,
   candidateEmails = [],
@@ -126,7 +169,6 @@ async function findClientDriveFolderUrl({
       const email = String(rawEmail || "").trim().toLowerCase();
       if (!email || email.endsWith("@sibotherm.com")) continue;
 
-      // 1. Căutare directă după adresa completă de email în numele dosarului
       const listRes = await drive.files.list({
         q: `mimeType = 'application/vnd.google-apps.folder' and trashed = false and name contains '${escapeDriveQueryValue(email)}'`,
         orderBy: "modifiedTime desc",
@@ -138,7 +180,6 @@ async function findClientDriveFolderUrl({
 
       let chosen = pickBestClientFolder(listRes.data.files || [], email);
 
-      // 2. Fallback după partea dinainte de @ (verificând strict în JS prezența adresei complete)
       if (!chosen) {
         const localPart = email.split("@")[0] || "";
         if (localPart.length >= 4) {
@@ -238,18 +279,47 @@ function collectRawTextAndHtmlFromPayload(payload, chunks = []) {
 }
 
 function extractDriveFolderUrlFromSentMessages(messages = []) {
-  const folderRx =
-    /https:\/\/drive\.google\.com\/drive\/folders\/([a-zA-Z0-9_-]+)(?:\?usp=[a-zA-Z0-9_]+)?/i;
+  let secondaryFolderId = "";
+
+  // Căutăm de la cel mai nou mesaj SENT spre cel mai vechi, prioritizând linkurile pe „dosar_proiect” / „Dosar_proiect...”
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i];
     if (!(m.labelIds || []).includes("SENT")) continue;
     const combined = collectRawTextAndHtmlFromPayload(m.payload, []).join("\n");
-    const match = folderRx.exec(combined);
-    if (match && match[1]) {
-      return `https://drive.google.com/drive/folders/${match[1]}?usp=drive_link`;
+
+    const anchorRx =
+      /<a\b[^>]*href=["']https:\/\/drive\.google\.com\/drive\/folders\/([a-zA-Z0-9_-]+)[^"']*["'][^>]*>([\s\S]*?)<\/a>/gi;
+    let aMatch;
+    while ((aMatch = anchorRx.exec(combined)) !== null) {
+      const folderId = aMatch[1];
+      const anchorLabel = repairMojibake(aMatch[2].replace(/<[^>]+>/g, "")).trim();
+      if (!folderId || GENERIC_SHARED_FOLDER_IDS.has(folderId)) continue;
+      if (/poze\s+montaj\s+distribuitor/i.test(anchorLabel)) continue;
+
+      if (/dosar/i.test(anchorLabel)) {
+        return `https://drive.google.com/drive/folders/${folderId}?usp=drive_link`;
+      }
+      if (!secondaryFolderId) {
+        secondaryFolderId = folderId;
+      }
+    }
+
+    if (!secondaryFolderId) {
+      const plainRx = /https:\/\/drive\.google\.com\/drive\/folders\/([a-zA-Z0-9_-]+)/gi;
+      let pMatch;
+      while ((pMatch = plainRx.exec(combined)) !== null) {
+        const folderId = pMatch[1];
+        if (folderId && !GENERIC_SHARED_FOLDER_IDS.has(folderId)) {
+          secondaryFolderId = folderId;
+          break;
+        }
+      }
     }
   }
-  return "";
+
+  return secondaryFolderId
+    ? `https://drive.google.com/drive/folders/${secondaryFolderId}?usp=drive_link`
+    : "";
 }
 
 function collectSentAttachmentsNames(messages = []) {
@@ -274,7 +344,6 @@ function collectCandidateClientEmails(messages, gmailHelper, senderEmail, sentAt
   const emails = new Set();
   if (senderEmail) emails.add(senderEmail.toLowerCase());
 
-  // Adresele din numele facturilor PDF trimise în fir (ex.: THERM779 P26 email@client.ro Brașov pdc.pdf)
   for (const name of sentAttachmentNames || []) {
     for (const em of extractEmailsFromText(name)) {
       if (!em.endsWith("@sibotherm.com")) emails.add(em);
@@ -377,6 +446,120 @@ async function loadPaymentInlineParts(gmail, attachments = []) {
   return parts;
 }
 
+function inferCategoryDeterministically({
+  sentInvoiceContext = "",
+  sentAttachmentNames = [],
+  clientLabels = [],
+  subject = "",
+  unansweredText = ""
+}) {
+  const latestInvoiceSlice = String(sentInvoiceContext || "").split("\n---\n").pop() || "";
+  const combinedInvoice = `${latestInvoiceSlice}\n${sentAttachmentNames.join(" ")}`;
+  const hasWorkLabels = clientLabels.some((l) =>
+    ["L♨️", "L⛽", "L🚿", "L🅱️", "L🔥"].includes(l)
+  );
+  const hasPdcProjectOnly =
+    clientLabels.includes("P⛽") &&
+    !clientLabels.some((l) => l === "P♨️" || l.startsWith("P♨️/"));
+
+  if (
+    /factura\s+dvs\s*°\s*proiect\s+pdc/i.test(combinedInvoice) ||
+    /\bTHERM\d+\s+PdC\d{2}\b/i.test(combinedInvoice) ||
+    (/factura\s+dvs\s*°\s*proiect/i.test(combinedInvoice) && hasPdcProjectOnly)
+  ) {
+    return "proiect_pdc";
+  }
+
+  if (
+    /factura\s+dvs\s*°\s*proiect\b/i.test(combinedInvoice) ||
+    /\bTHERM\d+\s+P\d{2}\b/i.test(combinedInvoice) ||
+    (/dosar_proiect/i.test(combinedInvoice) && !hasWorkLabels) ||
+    (/proiect\s+[îi]nc[ăa]lzire\s+[îi]n\s+pardoseal[ăa]/i.test(subject) && !hasWorkLabels)
+  ) {
+    return "proiect_ipat";
+  }
+
+  if (/\bplata\s+manoperei\b/i.test(unansweredText)) {
+    return "manopera";
+  }
+
+  if (
+    /montaj\s*\+\s*ind/i.test(combinedInvoice) ||
+    /diferen[țt][ăa]\s+montaj/i.test(combinedInvoice) ||
+    /\b(?:WORK|DESIGN)\d+/i.test(combinedInvoice) ||
+    (/factura\s+dvs\s*°\s*materiale/i.test(combinedInvoice) && hasWorkLabels)
+  ) {
+    return "lucrari";
+  }
+
+  if (/factura\s+dvs\s*°\s*boiler/i.test(combinedInvoice) || /boiler\s+cu\s+pdc/i.test(combinedInvoice)) {
+    return "boiler_pdc";
+  }
+
+  if (/factura\s+dvs\s*°\s*pdc\b/i.test(combinedInvoice)) {
+    return "pdc";
+  }
+
+  if (/factura\s+dvs\s*°\s*central[ăa]/i.test(combinedInvoice)) {
+    return "ct_gaz";
+  }
+
+  if (/factura\s+dvs\s*°\s*materiale/i.test(combinedInvoice)) {
+    return "materiale";
+  }
+
+  if (clientLabels.some((l) => l === "P♨️" || l.startsWith("P♨️/")) && !hasWorkLabels) {
+    return "proiect_ipat";
+  }
+
+  return "factura_generala";
+}
+
+function classifyPaymentFallbackDeterministic({
+  subject,
+  unansweredText,
+  sentInvoiceContext,
+  sentAttachmentNames,
+  clientAttachmentNames,
+  clientLabels
+}) {
+  const cleanText = cleanClientPaymentText(unansweredText);
+  if (FUTURE_OR_UNPAID_RX.test(cleanText)) {
+    return { isPaymentConfirmation: false };
+  }
+
+  const attLooksLikePaymentProof = (clientAttachmentNames || []).some((name) =>
+    /(payment|proof|op\b|plata|plată|ordin|dovada|confirmare|chitanta|tranzactie|receipt|ing|revolut|bcr|bt|raiffeisen|brd|unicredit|cec)/i.test(
+      name
+    )
+  );
+  const subjectLooksLikePaymentProof = CLEAR_COMPLETED_PAYMENT_RX.test(subject);
+  const textLooksLikePayment =
+    CLEAR_COMPLETED_PAYMENT_RX.test(cleanText) ||
+    /^(?:bun[ăa][^a-zăâîșț]*|salut[^a-zăâîșț]*)?(?:am\s+)?(?:achitat|pl[ăa]tit)\b/i.test(cleanText);
+
+  if (!textLooksLikePayment && !attLooksLikePaymentProof && !subjectLooksLikePaymentProof) {
+    return { isPaymentConfirmation: false };
+  }
+
+  const category = inferCategoryDeterministically({
+    sentInvoiceContext,
+    sentAttachmentNames,
+    clientLabels,
+    subject,
+    unansweredText: cleanText
+  });
+
+  return {
+    isPaymentConfirmation: true,
+    paymentCategory: category,
+    invoiceCount: sentAttachmentNames.length > 1 ? sentAttachmentNames.length : 1,
+    hasTechnicalQuestion: false,
+    cleanTechnicalQuestion: "",
+    reason: "Fallback determinist confirmare plată"
+  };
+}
+
 function getShortThankYouLine(category, invoiceCount = 1) {
   switch (category) {
     case "proiect_ipat":
@@ -422,7 +605,7 @@ function renderFullPaymentTemplate({
     ? `<span style="font-size:12pt"><a href="${escapeHtml(driveFolderUrl)}" target="_blank">dosarul dvs</a></span>`
     : "dosarul dvs";
 
-  // 1. PROIECT IPAT -> șablon complet foaia 🙏🏻 + toate superlinkurile + Corina (#Co)
+  // 1. PROIECT IPAT -> șablon complet foaia 🙏🏻 + superlinkuri + Corina (#Co)
   if (category === "proiect_ipat") {
     const plainBody = [
       "🙏🏻 Mulțumim mult pentru plata proiectului de IPAT",
@@ -465,7 +648,7 @@ function renderFullPaymentTemplate({
     return { colleagueLabel: "#Co", replyPlain: plainBody, replyHtml: htmlBody };
   }
 
-  // 2. PROIECT PdC -> șablon complet foaia 🙏🏻 + toate superlinkurile + Corina (#Co)
+  // 2. PROIECT PdC -> șablon complet foaia 🙏🏻 + superlinkuri + Corina (#Co)
   if (category === "proiect_pdc") {
     const plainBody = [
       "🙏🏻 Mulțumim mult pentru plata proiectului PdC.",
@@ -569,10 +752,12 @@ async function classifyPaymentWithGemini({
   contactName,
   inlineParts
 }) {
+  const cleanText = cleanClientPaymentText(unansweredText);
+
   const systemInstruction = `Ești verificatorul de plăți și facturi Sibotherm. Analizezi ultimul mesaj primit de la client (plus eventualul atașament PDF/imagine OP bancar) și ultimele facturi trimise de Sibotherm în fir.
 
 REGULI STRICTE:
-1. isPaymentConfirmation = true DOAR dacă plata a fost DEJA efectuată / confirmată acum de client (ex.: „Am plătit”, „Am achitat”, „Am efectuat plățile”, „Atașez OP / dovada plății” SAU atașamentul este un ordin de plată / confirmare tranzacție bancară / plată cu cardul).
+1. isPaymentConfirmation = true DOAR dacă plata a fost DEJA efectuată / confirmată acum de client (ex.: „Achitat”, „Am plătit”, „Am achitat”, „Am efectuat plățile”, „Atașez OP / dovada plății” SAU atașamentul este un ordin de plată / confirmare tranzacție bancară / plată cu cardul).
    - Dacă clientul doar promite că va plăti în viitor („Voi plăti mâine”, „Este ok, achit cash la montaj”), cere factura, întreabă cum să plătească sau discută un deviz neachitat -> setează OBLIGATORIU isPaymentConfirmation = false.
 
 2. Stabilirea exactă a categoriei paymentCategory (ce anume a plătit):
@@ -589,7 +774,7 @@ REGULI STRICTE:
 
 3. Verificare întrebare tehnică în același mail:
    - hasTechnicalQuestion = true DOAR dacă, pe lângă confirmarea plății, clientul pune și o întrebare tehnică / de proiectare / de șantier / de echipament la care trebuie răspuns ingineresc.
-   - Simplul salut, mulțumirile, rugămintea „Vă rog să confirmați primirea plății” sau detaliile bancare NU sunt întrebări tehnice (hasTechnicalQuestion = false).
+   - Simplul salut, mulțumirile, cuvântul „Achitat”, rugămintea „Vă rog să confirmați primirea plății” sau detaliile bancare NU sunt întrebări tehnice (hasTechnicalQuestion = false).
    - Dacă hasTechnicalQuestion = true, pune în cleanTechnicalQuestion textul curat al întrebării tehnice (fără propoziția despre plată/OP).`;
 
   const promptText = [
@@ -598,7 +783,7 @@ REGULI STRICTE:
     `FIȘIERE FACTURI TRIMISE DE NOI ÎN FIR: ${sentAttachmentNames.join("; ") || "(niciunul detectat)"}`,
     `EXTRAS MESAJE FACTURI TRIMISE DE NOI:\n${sentInvoiceContext || "(nu apare text de factură în fir)"}`,
     `FIȘIERE ATAȘATE ACUM DE CLIENT: ${clientAttachmentNames.join("; ") || "(niciun atașament)"}`,
-    `MESAJUL NOU AL CLIENTULUI:\n${unansweredText || "(mesaj fără text, doar atașament)"}`
+    `MESAJUL NOU AL CLIENTULUI:\n${cleanText || "(mesaj fără text, doar atașament)"}`
   ].join("\n\n");
 
   const contents = [
@@ -642,19 +827,56 @@ REGULI STRICTE:
     ]
   };
 
-  const res = await ai.models.generateContent({
-    model: "gemini-2.5-flash",
-    contents,
-    config: {
-      systemInstruction,
-      temperature: 0.1,
-      responseMimeType: "application/json",
-      responseSchema
-    }
-  });
+  const baseConfig = {
+    systemInstruction,
+    temperature: 0.1,
+    responseMimeType: "application/json",
+    responseSchema
+  };
 
-  const jsonMatch = String(res.text || "").match(/\{[\s\S]*\}/);
-  return JSON.parse(jsonMatch ? jsonMatch[0] : res.text);
+  try {
+    let res;
+    try {
+      res = await ai.models.generateContent({
+        model: "gemini-2.5-flash",
+        contents,
+        config: { ...baseConfig, thinkingConfig: { thinkingBudget: 0 } }
+      });
+    } catch (flashErr) {
+      console.warn(`⚠️ [PLATĂ GEMINI FLASH] Reîncerc pe fallback (${flashErr.message})`);
+      res = await ai.models.generateContent({
+        model: process.env.GEMINI_MODEL || "gemini-2.5-pro",
+        contents,
+        config: baseConfig
+      });
+    }
+
+    const jsonMatch = String(res.text || "").match(/\{[\s\S]*\}/);
+    const parsed = JSON.parse(jsonMatch ? jsonMatch[0] : res.text);
+
+    // Dacă Gemini a lăsat factura_generala, dar antetul ultimei facturi din fir indică clar proiect IPAT / lucrări etc.
+    if (parsed.isPaymentConfirmation && parsed.paymentCategory === "factura_generala") {
+      parsed.paymentCategory = inferCategoryDeterministically({
+        sentInvoiceContext,
+        sentAttachmentNames,
+        clientLabels,
+        subject,
+        unansweredText: cleanText
+      });
+    }
+
+    return parsed;
+  } catch (err) {
+    console.warn(`⚠️ [PLATĂ GEMINI EROARE] Aplic clasificarea deterministă (${err.message})`);
+    return classifyPaymentFallbackDeterministic({
+      subject,
+      unansweredText: cleanText,
+      sentInvoiceContext,
+      sentAttachmentNames,
+      clientAttachmentNames,
+      clientLabels
+    });
+  }
 }
 
 async function inspectThreadForPayment({
@@ -673,6 +895,8 @@ async function inspectThreadForPayment({
   threadLabelSet,
   isWhatsAppThread
 }) {
+  const cleanUnanswered = cleanClientPaymentText(unansweredCombined);
+
   const unansweredClientMsgs = [];
   for (let i = nonDraftMessages.length - 1; i >= 0; i--) {
     if ((nonDraftMessages[i].labelIds || []).includes("SENT")) break;
@@ -702,9 +926,9 @@ async function inspectThreadForPayment({
   }
 
   const textHasPaymentHint =
-    PAYMENT_TEXT_HINT_RX.test(unansweredCombined) || PAYMENT_TEXT_HINT_RX.test(subject);
+    PAYMENT_TEXT_HINT_RX.test(cleanUnanswered) || PAYMENT_TEXT_HINT_RX.test(subject);
   const attNameHasPaymentHint = clientAttachments.some((a) =>
-    /\b(op|plata|plată|ordin|dovada|confirmare|chitanta|tranzactie|receipt|ing|revolut|bcr|bt|raiffeisen|brd|unicredit|cec|libra)\b/i.test(
+    /(payment|proof|\bop\b|plata|plată|ordin|dovada|confirmare|chitanta|tranzactie|receipt|ing|revolut|bcr|bt|raiffeisen|brd|unicredit|cec|libra)/i.test(
       a.filename
     )
   );
@@ -713,7 +937,7 @@ async function inspectThreadForPayment({
     textHasPaymentHint ||
     attNameHasPaymentHint ||
     (clientAttachments.length > 0 && hasSentInvoiceInThread && !lastSentWasAlreadyPaymentThankYou) ||
-    (clientAttachments.length > 0 && !unansweredCombined && nonDraftMessages.length === 1);
+    (clientAttachments.length > 0 && !cleanUnanswered && nonDraftMessages.length === 1);
 
   if (!shouldInspectWithAi) {
     return { isPaymentConfirmation: false };
@@ -744,7 +968,7 @@ async function inspectThreadForPayment({
   const decision = await classifyPaymentWithGemini({
     ai,
     subject,
-    unansweredText: unansweredCombined,
+    unansweredText: cleanUnanswered,
     sentInvoiceContext,
     sentAttachmentNames,
     clientAttachmentNames: clientAttachments.map((a) => a.filename),
@@ -757,7 +981,6 @@ async function inspectThreadForPayment({
     return { isPaymentConfirmation: false };
   }
 
-  // Pentru proiecte (IPAT / PdC), căutăm în Google Drive dosarul clientului "@ mail_om oraș pdc"
   let driveFolderUrl = fallbackThreadFolderUrl;
   if (decision.paymentCategory === "proiect_ipat" || decision.paymentCategory === "proiect_pdc") {
     const auth = resolveAuthClient(gmail, oAuth2Client);
@@ -818,6 +1041,10 @@ async function inspectThreadForPayment({
     };
   }
 
+  console.log(
+    `💳 [CONFIRMARE PLATĂ DETECTATĂ] ${senderEmail} -> categorie=${decision.paymentCategory}, coleg=${fullTemplate.colleagueLabel}`
+  );
+
   return {
     isPaymentConfirmation: true,
     hasTechnicalQuestion: false,
@@ -840,6 +1067,8 @@ async function finalizeStandalonePaymentDraft({
   threadLabelSet,
   lastRealMsgLabelSet,
   openedNewParallelThread,
+  existingEmailThread,
+  replyInExistingThread,
   outOfThreadLabel
 }) {
   const labelsToApply = new Set();
@@ -868,16 +1097,42 @@ async function finalizeStandalonePaymentDraft({
     );
   }
 
+  let targetThreadId = threadId;
+  let targetLastMsg = lastRealMsg;
+
+  if (
+    replyInExistingThread &&
+    openedNewParallelThread &&
+    existingEmailThread?.lastClientMsgId
+  ) {
+    try {
+      const fullOldMsg = await gmail.users.messages.get({
+        userId: "me",
+        id: existingEmailThread.lastClientMsgId,
+        format: "FULL"
+      });
+      if (fullOldMsg?.data?.payload) {
+        targetThreadId = existingEmailThread.threadId;
+        targetLastMsg = fullOldMsg.data;
+        console.log(
+          `🔀 [PLATĂ READUSĂ ÎN FIRUL VECHI] Plasez ciorna de mulțumire în firul existent ${targetThreadId}.`
+        );
+      }
+    } catch (mergeErr) {
+      console.warn(`⚠️ [PLATĂ READUCERE FIR] Rămân pe firul curent (${mergeErr.message})`);
+    }
+  }
+
   await gmailHelper.upsertTechnicalDraft(gmail, {
-    threadId,
-    lastMessage: lastRealMsg,
+    threadId: targetThreadId,
+    lastMessage: targetLastMsg,
     plainBody: fullTemplate.replyPlain,
     htmlBody: isWhatsAppThread ? "" : fullTemplate.replyHtml,
     includeSignature: false
   });
 
   console.log(
-    `📝 [CIORNĂ MULȚUMIRE PLATĂ] Salvată în firul ${threadId} pentru ${senderEmail} (${fullTemplate.colleagueLabel}, „${subject}”)`
+    `📝 [CIORNĂ MULȚUMIRE PLATĂ] Salvată în firul ${targetThreadId} pentru ${senderEmail} (${fullTemplate.colleagueLabel}, „${subject}”)`
   );
 }
 
