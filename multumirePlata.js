@@ -1,12 +1,5 @@
+const { google } = require("googleapis");
 const { Type } = require("@google/genai");
-
-const CORINA_SIGNATURE_PLAIN = "\n\n---\nsibotherm.com\nCorina\n0750476015";
-const CORINA_SIGNATURE_HTML =
-  '<br><br>---<br><a href="https://www.sibotherm.com/">sibotherm.com</a><br>Corina<br>0750476015';
-
-const SONIA_SIGNATURE_PLAIN = "\n\n---\nsibotherm.com\nSonia\n0750428827";
-const SONIA_SIGNATURE_HTML =
-  '<br><br>---<br><a href="https://www.sibotherm.com/">sibotherm.com</a><br>Sonia<br>0750428827';
 
 const SUPPORTED_INLINE_MIMES = new Set([
   "application/pdf",
@@ -25,13 +18,19 @@ const PAYMENT_TEXT_HINT_RX =
   /\b(plat[aăe]|pl[ăa]tit\w*|pl[ăa]ți\w*|achitat\w*|virat\w*|virament\w*|transfer\w*|ordin\s+de\s+plat[ăa]|op\b|op-ul\b|dovad[aă]|confirmare\w*\s+pl[ăa]t\w*|chitan[țt]\w*|extras\w*|tranzac[țt]i\w*|factur\w*|revolut|home\s*bank|bt\s*pay)\b/i;
 
 const SENT_INVOICE_HINT_RX =
-  /(factura\s+dvs|ata[șs][aă]m\s+factura|ata[șs]at\s+factura|trimitem\s+factura|descriere\s+plat[ăa]|link\s+de\s+plat[ăa]|valoare:\s*\d|ro\d{2}[a-z]{4}\d{10,}|\b(therm|spl0|optim\d|work\d|design\d)\d*\b)/i;
+  /(factura\s+dvs|facturile\s+dvs|ata[șs][aă]m\s+factura|ata[șs]at\s+factura|trimitem\s+factura|descriere\s+plat[ăa]|link\s+de\s+plat[ăa]|valoare:\s*\d|ro\d{2}[a-z]{4}\d{10,}|\b(therm|spl0|optim\d|work\d|design\d)\d*\b)/i;
 
 const ALREADY_THANKED_PAYMENT_RX =
   /(mul[țt]umim\s+(mult\s+)?pentru\s+plata|suntem\s+recunosc[ăa]tori\s+pentru\s+plata)/i;
 
-const PLANS_ALREADY_DELIVERED_RX =
-  /(parte\s+desenat[ăa]\s+proiect|am\s+ad[ăa]ugat\s+partea\s+desenat[ăa])/i;
+const TABLE_OPEN_HTML =
+  '<div dir="ltr"><table cellspacing="0" cellpadding="0" dir="ltr" style="table-layout:fixed;font-size:10pt;font-family:Arial,sans-serif;width:0px"><colgroup><col width="600"></colgroup><tbody>';
+const TABLE_CLOSE_HTML = "</tbody></table></div>";
+
+const HEADER_TD_STYLE =
+  'vertical-align:middle;background-color:rgb(238,247,227);font-family:"Google Sans",Arial,sans-serif;font-size:12pt;overflow:hidden;padding:2px 3px';
+const BODY_TD_STYLE =
+  'vertical-align:middle;font-family:"Google Sans",Arial,sans-serif;font-size:10pt;overflow:hidden;padding:2px 3px';
 
 function repairMojibake(str = "") {
   const input = String(str || "");
@@ -50,6 +49,122 @@ function escapeHtml(text = "") {
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;");
+}
+
+function extractEmailsFromText(text = "") {
+  const matches =
+    String(text || "").match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) || [];
+  return [...new Set(matches.map((e) => e.trim().toLowerCase()))];
+}
+
+function resolveAuthClient(gmail, explicitAuth = null) {
+  if (explicitAuth) return explicitAuth;
+  if (gmail?.context?._options?.auth) return gmail.context._options.auth;
+
+  if (
+    process.env.GMAIL_CLIENT_ID &&
+    process.env.GMAIL_CLIENT_SECRET &&
+    process.env.GMAIL_REFRESH_TOKEN
+  ) {
+    const client = new google.auth.OAuth2(
+      process.env.GMAIL_CLIENT_ID,
+      process.env.GMAIL_CLIENT_SECRET,
+      process.env.GMAIL_REDIRECT_URI || "https://developers.google.com/oauthplayground"
+    );
+    client.setCredentials({ refresh_token: process.env.GMAIL_REFRESH_TOKEN });
+    return client;
+  }
+  return null;
+}
+
+function escapeDriveQueryValue(val = "") {
+  return String(val || "")
+    .replace(/\\/g, "\\\\")
+    .replace(/'/g, "\\'");
+}
+
+function normalizeDriveFolderUrl(folderId = "", webViewLink = "") {
+  const cleanId = String(folderId || "").trim();
+  if (cleanId) {
+    return `https://drive.google.com/drive/folders/${cleanId}?usp=drive_link`;
+  }
+  return String(webViewLink || "").trim();
+}
+
+function pickBestClientFolder(folders = [], email = "") {
+  const targetEmail = String(email || "").toLowerCase();
+  const matching = folders.filter((f) =>
+    String(f.name || "").toLowerCase().includes(targetEmail)
+  );
+  if (!matching.length) return null;
+
+  // Prioritatea 1: dosarul cu "@ mail_om oraș pdc" (începe cu @)
+  const atPrefixFolder = matching.find((f) => String(f.name || "").trim().startsWith("@"));
+  if (atPrefixFolder) return atPrefixFolder;
+
+  // Prioritatea 2: dosar care conține @ înaintea adresei sau cod de proiect/lucrare (P26, LP26, LPdC26...)
+  const codedFolder = matching.find((f) =>
+    /^(?:@|\s*(?:LPdC|LP|L|P|PdC|PS|PM|VBpdc)\d{2})\b/i.test(String(f.name || "").trim())
+  );
+  if (codedFolder) return codedFolder;
+
+  return matching[0];
+}
+
+// Caută în Google Drive dosarul clientului ("@ mail_om oraș pdc"), cu fallback pe linkul din fir
+async function findClientDriveFolderUrl({
+  auth,
+  candidateEmails = [],
+  fallbackThreadFolderUrl = ""
+}) {
+  if (!auth) return fallbackThreadFolderUrl || "";
+
+  try {
+    const drive = google.drive({ version: "v3", auth });
+
+    for (const rawEmail of candidateEmails) {
+      const email = String(rawEmail || "").trim().toLowerCase();
+      if (!email || email.endsWith("@sibotherm.com")) continue;
+
+      // 1. Căutare directă după adresa completă de email în numele dosarului
+      const listRes = await drive.files.list({
+        q: `mimeType = 'application/vnd.google-apps.folder' and trashed = false and name contains '${escapeDriveQueryValue(email)}'`,
+        orderBy: "modifiedTime desc",
+        pageSize: 20,
+        fields: "files(id, name, webViewLink, modifiedTime)",
+        supportsAllDrives: true,
+        includeItemsFromAllDrives: true
+      });
+
+      let chosen = pickBestClientFolder(listRes.data.files || [], email);
+
+      // 2. Fallback după partea dinainte de @ (verificând strict în JS prezența adresei complete)
+      if (!chosen) {
+        const localPart = email.split("@")[0] || "";
+        if (localPart.length >= 4) {
+          const fallbackRes = await drive.files.list({
+            q: `mimeType = 'application/vnd.google-apps.folder' and trashed = false and name contains '${escapeDriveQueryValue(localPart)}'`,
+            orderBy: "modifiedTime desc",
+            pageSize: 25,
+            fields: "files(id, name, webViewLink, modifiedTime)",
+            supportsAllDrives: true,
+            includeItemsFromAllDrives: true
+          });
+          chosen = pickBestClientFolder(fallbackRes.data.files || [], email);
+        }
+      }
+
+      if (chosen?.id) {
+        const url = normalizeDriveFolderUrl(chosen.id, chosen.webViewLink);
+        console.log(`📁 [DOSAR CLIENT DRIVE] Găsit „${chosen.name}” -> ${url}`);
+        return url;
+      }
+    }
+  } catch (err) {
+    console.warn(`⚠️ [DOSAR CLIENT DRIVE] Eroare la căutarea în Drive (${err.message})`);
+  }
+
+  return fallbackThreadFolderUrl || "";
 }
 
 function inferMimeFromFilename(filename = "", fallbackMime = "") {
@@ -123,15 +238,15 @@ function collectRawTextAndHtmlFromPayload(payload, chunks = []) {
 }
 
 function extractDriveFolderUrlFromSentMessages(messages = []) {
-  const folderRx = /https:\/\/drive\.google\.com\/drive\/folders\/[a-zA-Z0-9_-]+(?:\?usp=[a-zA-Z0-9_]+)?/gi;
+  const folderRx =
+    /https:\/\/drive\.google\.com\/drive\/folders\/([a-zA-Z0-9_-]+)(?:\?usp=[a-zA-Z0-9_]+)?/i;
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i];
     if (!(m.labelIds || []).includes("SENT")) continue;
-    const chunks = collectRawTextAndHtmlFromPayload(m.payload, []);
-    const combined = chunks.join("\n");
-    const matches = combined.match(folderRx);
-    if (matches && matches.length > 0) {
-      return matches[0];
+    const combined = collectRawTextAndHtmlFromPayload(m.payload, []).join("\n");
+    const match = folderRx.exec(combined);
+    if (match && match[1]) {
+      return `https://drive.google.com/drive/folders/${match[1]}?usp=drive_link`;
     }
   }
   return "";
@@ -145,14 +260,38 @@ function collectSentAttachmentsNames(messages = []) {
     for (const a of atts) {
       if (a.filename) names.push(a.filename);
     }
-    // Extragem și numele PDF-urilor inserate ca linkuri/chip-uri din Google Drive în facturile trimise
     const rawChunks = collectRawTextAndHtmlFromPayload(m.payload, []).join("\n");
-    const chipMatches = rawChunks.match(/\b(?:THERM|SPL|OPTIM|WORK|DESIGN|F)\d+[^\n<>"]{2,90}?\.pdf\b/gi) || [];
+    const chipMatches =
+      rawChunks.match(/\b(?:THERM|SPL|OPTIM|WORK|DESIGN|F)\d+[^\n<>"]{2,110}?\.pdf\b/gi) || [];
     for (const cm of chipMatches) {
       names.push(repairMojibake(cm.trim()));
     }
   }
   return [...new Set(names)];
+}
+
+function collectCandidateClientEmails(messages, gmailHelper, senderEmail, sentAttachmentNames) {
+  const emails = new Set();
+  if (senderEmail) emails.add(senderEmail.toLowerCase());
+
+  // Adresele din numele facturilor PDF trimise în fir (ex.: THERM779 P26 email@client.ro Brașov pdc.pdf)
+  for (const name of sentAttachmentNames || []) {
+    for (const em of extractEmailsFromText(name)) {
+      if (!em.endsWith("@sibotherm.com")) emails.add(em);
+    }
+  }
+
+  for (const m of messages || []) {
+    const headers = m.payload?.headers || [];
+    for (const hName of ["From", "To", "Cc", "Reply-To"]) {
+      const val = gmailHelper.getHeader(headers, hName);
+      for (const em of extractEmailsFromText(val)) {
+        if (!em.endsWith("@sibotherm.com")) emails.add(em);
+      }
+    }
+  }
+
+  return [...emails];
 }
 
 async function findRecentInvoiceContextAcrossThreads(gmail, gmailHelper, senderEmail, currentThreadId) {
@@ -241,7 +380,7 @@ async function loadPaymentInlineParts(gmail, attachments = []) {
 function getShortThankYouLine(category, invoiceCount = 1) {
   switch (category) {
     case "proiect_ipat":
-      return "🙏🏻 Mulțumim mult pentru plata proiectului de IPAT.";
+      return "🙏🏻 Mulțumim mult pentru plata proiectului de IPAT";
     case "proiect_pdc":
       return "🙏🏻 Mulțumim mult pentru plata proiectului PdC.";
     case "pdc":
@@ -252,12 +391,11 @@ function getShortThankYouLine(category, invoiceCount = 1) {
       return "🙏🏻 Vă mulțumim pentru plata centralei termice.";
     case "echipamente":
       return "🙏🏻 Suntem recunoscători pentru plata echipamentelor.";
-    case "materiale":
-      return "🙏🏻 Vă mulțumim pentru plata materialelor.";
     case "manopera":
       return "🙏🏻 Vă mulțumim pentru plata manoperei.";
     case "lucrari":
       return "🙏🏻 Vă mulțumim pentru plata lucrărilor.";
+    case "materiale":
     default:
       return invoiceCount > 1
         ? "🙏🏻 Vă mulțumim pentru plata facturilor."
@@ -265,107 +403,78 @@ function getShortThankYouLine(category, invoiceCount = 1) {
   }
 }
 
-function buildSignedBodies(plainCore, htmlCore, colleagueLabel, isWhatsAppThread) {
-  const cleanPlain = String(plainCore || "").replace(/\r\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
-  const cleanHtml = String(htmlCore || "").trim();
-
-  if (isWhatsAppThread) {
-    return { replyPlain: cleanPlain, replyHtml: "" };
-  }
-
-  const sigPlain = colleagueLabel === "#Co" ? CORINA_SIGNATURE_PLAIN : SONIA_SIGNATURE_PLAIN;
-  const sigHtml = colleagueLabel === "#Co" ? CORINA_SIGNATURE_HTML : SONIA_SIGNATURE_HTML;
-
-  return {
-    replyPlain: `${cleanPlain}${sigPlain}`,
-    replyHtml: `<div>${cleanHtml}${sigHtml}</div>`
-  };
+function buildSheetTableHtml(headerText, bodyRowsHtml = []) {
+  const rows = [
+    `<tr><td style="${HEADER_TD_STYLE}">${headerText}</td></tr>`,
+    ...bodyRowsHtml.map((cellHtml) => `<tr><td style="${BODY_TD_STYLE}">${cellHtml}</td></tr>`)
+  ];
+  return `${TABLE_OPEN_HTML}${rows.join("")}${TABLE_CLOSE_HTML}`;
 }
 
 function renderFullPaymentTemplate({
   category,
   invoiceCount,
   driveFolderUrl,
-  plansAlreadyDelivered,
   isProjectOnlyThread,
   isWhatsAppThread
 }) {
-  // 1. PROIECT IPAT -> Corina (#Co)
+  const dosarAnchorHtml = driveFolderUrl
+    ? `<span style="font-size:12pt"><a href="${escapeHtml(driveFolderUrl)}" target="_blank">dosarul dvs</a></span>`
+    : "dosarul dvs";
+
+  // 1. PROIECT IPAT -> șablon complet foaia 🙏🏻 + toate superlinkurile + Corina (#Co)
   if (category === "proiect_ipat") {
-    const dosarPlain = driveFolderUrl ? `dosarul (${driveFolderUrl})` : "dosarul";
-    const dosarHtml = driveFolderUrl
-      ? `<a href="${escapeHtml(driveFolderUrl)}">dosarul</a>`
-      : "dosarul";
-
-    const plansPlainLine = plansAlreadyDelivered
-      ? ""
-      : "Vom preda (încărca) și planșele în 4..5 zile lucrătoare; vă scriem.\n";
-    const plansHtmlLine = plansAlreadyDelivered
-      ? ""
-      : "Vom preda (încărca) și planșele în 4..5 zile lucrătoare; vă scriem.<br>";
-
-    const plainCore = [
+    const plainBody = [
       "🙏🏻 Mulțumim mult pentru plata proiectului de IPAT",
-      `Dacă accesul în ${dosarPlain} dvs era limitat, după plată, va deveni permanent și pentru oricine are linkul dosarului. Puteți downloada, lista, trimite altora etc. Fără conectare la cont Google, puteți downloada, apoi lista.`,
+      "Dacă accesul în dosarul dvs era limitat, după plată, va deveni permanent și pentru oricine are linkul dosarului. Puteți downloada, lista, trimite altora etc. Fără conectare la cont Google, puteți downloada, apoi lista.",
+      ...(driveFolderUrl ? [`Dosarul dvs: ${driveFolderUrl}`] : []),
       "°",
-      `${plansPlainLine}Vă stăm la un mail sau telefon distanță.`,
+      "Vom preda (încărca) și planșele în 4..5 zile lucrătoare; vă scriem.",
+      "Vă stăm la un mail sau telefon distanță.",
       "°",
-      "📢 Recomandare sibotherm.com (https://www.sibotherm.com/) amicilor dvs nu telefoane",
+      "📢 Recomandare sibotherm.com amicilor dvs nu telefoane",
       "Vă rugăm, direcționați amicii dvs pe site, nu le dați numerele noastre de telefon. Nu (mai) avem timpul necesar să începem de la zero explicații: pompa nu duce, trebuie grup de pompare și amestec (GPA), pași prea mari, bucle prea lungi, țevi sub mobilă, PdC/CTgaz prea mică șamd.",
       "°",
       "🆘 Text ajutător versus pompa nu face față, garanția nu se acordă fără GPA (https://www.sibotherm.com/proiect-i-p-faq/)",
       "°",
-      "⚠️ Atenție ° pornirea (https://www.sibotherm.com/pornire-incalzire-in-pardoseala/)!",
+      "⚠️ Atenție ° pornirea! (https://www.sibotherm.com/pornire-incalzire-in-pardoseala/)",
       "umplere, setări PdC/CTgaz, pornire, echilibrare, protocol uscare șapă",
       "°",
       "⚠️ Atenție ° inginerul de service CTgaz!",
       "Rareori, dar au fost cazuri când inginerul de service CTgaz spunea că nu se acordă garanție dacă nu există GPA. Nici vorbă, nu e specificat nici în manualul de instalare, nici în garanție. Dacă va fi nevoie, vă rugăm să ne sunați: 0750465209, Bogdan.",
       "°",
       "⚠️ Atenție ° inginerul de service PdC aer-apă!",
-      "Frecvent, au fost cazuri când inginerul de service PdC spunea că nu se acordă garanție dacă nu există GPA și/sau puffer/vas tampon. Într-adevăr, instalația trebuie să aibă un volum minim de apă recirculat permanent 24/7 pentru descărcare termică la degivrare și pentru evitarea erorii date de fluxostat circulație insuficientă. Nu e cazul dvs, fără actuatoare pe majoritatea buclelor (fără capi termostatați pe calorifere). Dacă va fi nevoie, vă rugăm să ne sunați: 0750465209, Bogdan. Nu e cazul Cluj-N., Craiova și limitrofe."
+      "Frecvent, au fost cazuri când inginerul de service PdC spunea că nu se acordă garanție dacă nu există GPA și/sau puffer/vas tampon. Într-adevăr, instalația trebuie să aibă un volum minim de apă recirculat permanent 24/7 pentru descărcare termică la degivrare și pentru evitarea erorii date de fluxostat circulație insuficientă. Nu e cazul dvs, fără actuatoare pe majoritatea buclelor (fără capi termostatați pe calorifere). Dacă va fi nevoie, vă rugăm să ne sunați: 0750465209, Bogdan. Nu e cazul Cluj-N., Craiova și limitrofe.",
+      "",
+      "sibotherm.com",
+      "Corina"
     ].join("\n");
 
-    const htmlCore = [
-      "<strong>🙏🏻 Mulțumim mult pentru plata proiectului de IPAT</strong><br>",
-      `Dacă accesul în ${dosarHtml} dvs era limitat, după plată, va deveni permanent și pentru oricine are linkul dosarului. Puteți downloada, lista, trimite altora etc. Fără conectare la cont Google, puteți downloada, apoi lista.<br>`,
-      "°<br>",
-      `${plansHtmlLine}Vă stăm la un mail sau telefon distanță.<br>`,
-      "°<br>",
-      '<strong>📢 Recomandare</strong> <a href="https://www.sibotherm.com/">sibotherm.com</a> amicilor dvs nu telefoane<br>',
-      "Vă rugăm, direcționați amicii dvs pe site, nu le dați numerele noastre de telefon. Nu (mai) avem timpul necesar să începem de la zero explicații: pompa nu duce, trebuie grup de pompare și amestec (GPA), pași prea mari, bucle prea lungi, țevi sub mobilă, PdC/CTgaz prea mică șamd.<br>",
-      "°<br>",
-      '<strong>🆘 Text ajutător</strong> versus <a href="https://www.sibotherm.com/proiect-i-p-faq/">pompa nu face față, garanția nu se acordă fără GPA</a><br>',
-      "°<br>",
-      '<strong>⚠️ Atenție ° <a href="https://www.sibotherm.com/pornire-incalzire-in-pardoseala/">pornirea</a>!</strong><br>',
-      "umplere, setări PdC/CTgaz, pornire, echilibrare, protocol uscare șapă<br>",
-      "°<br>",
-      "<strong>⚠️ Atenție ° inginerul de service CTgaz!</strong><br>",
-      "Rareori, dar au fost cazuri când inginerul de service CTgaz spunea că nu se acordă garanție dacă nu există GPA. Nici vorbă, nu e specificat nici în manualul de instalare, nici în garanție. Dacă va fi nevoie, vă rugăm să ne sunați: 0750465209, Bogdan.<br>",
-      "°<br>",
-      "<strong>⚠️ Atenție ° inginerul de service PdC aer-apă!</strong><br>",
-      "Frecvent, au fost cazuri când inginerul de service PdC spunea că nu se acordă garanție dacă nu există GPA și/sau puffer/vas tampon. Într-adevăr, instalația trebuie să aibă un volum minim de apă recirculat permanent 24/7 pentru descărcare termică la degivrare și pentru evitarea erorii date de fluxostat circulație insuficientă. Nu e cazul dvs, <strong>fără</strong> actuatoare pe majoritatea buclelor (fără capi termostatați pe calorifere). Dacă va fi nevoie, vă rugăm să ne sunați: 0750465209, Bogdan. Nu e cazul Cluj-N., Craiova și limitrofe."
-    ].join("");
+    if (isWhatsAppThread) {
+      return { colleagueLabel: "#Co", replyPlain: plainBody, replyHtml: "" };
+    }
 
-    return {
-      colleagueLabel: "#Co",
-      ...buildSignedBodies(plainCore, htmlCore, "#Co", isWhatsAppThread)
-    };
+    const htmlBody = buildSheetTableHtml("🙏🏻 Mulțumim mult pentru plata proiectului de IPAT ", [
+      `Dacă accesul în ${dosarAnchorHtml} era limitat, după plată, va deveni permanent și pentru oricine are linkul dosarului. Puteți downloada, lista, trimite altora etc. Fără conectare la cont Google, puteți downloada, apoi lista. <br>°<br>Vom preda (încărca) și planșele în 4..5 zile lucrătoare; vă scriem. <br>Vă stăm la un mail sau telefon distanță. <br>°`,
+      `<span style="font-size:12pt">📢 Recomandare</span> <a href="https://www.sibotherm.com/" target="_blank">sibotherm.com</a> amicilor dvs nu telefoane<br>Vă rugăm, direcționați amicii dvs pe site, nu le dați numerele noastre de telefon. Nu (mai) avem timpul necesar să începem de la zero explicații: pompa nu duce, trebuie grup de pompare și amestec (GPA), pași prea mari, bucle prea lungi, țevi sub mobilă, PdC/CTgaz prea mică șamd.<br>°<br><span style="font-size:12pt">🆘 Text ajutător</span> versus <a href="https://www.sibotherm.com/proiect-i-p-faq/" target="_blank">pompa nu face față, garanția nu se acordă fără GPA</a><br>°`,
+      `<span style="font-size:12pt">⚠️ Atenție ° <a href="https://www.sibotherm.com/pornire-incalzire-in-pardoseala/" target="_blank">pornirea</a>!</span><br>umplere, setări PdC/CTgaz, pornire, echilibrare, protocol uscare șapă<br>°`,
+      `<span style="font-size:12pt">⚠️ Atenție ° inginerul de service CTgaz! </span><br>Rareori, dar au fost cazuri când inginerul de service CTgaz spunea că nu se acordă garanție dacă nu există GPA. Nici vorbă, nu e specificat nici în manualul de instalare, nici în garanție. Dacă va fi nevoie, vă rugăm să ne sunați: 0750465209, Bogdan. <br>°`,
+      `<span style="font-size:12pt">⚠️ Atenție ° inginerul de service PdC aer-apă!</span><br>Frecvent, au fost cazuri când inginerul de service PdC spunea că nu se acordă garanție dacă nu există GPA și/sau puffer/vas tampon. Într-adevăr, instalația trebuie să aibă un volum minim de apă recirculat permanent 24/7 pentru descărcare termică la degivrare și pentru evitarea erorii date de fluxostat circulație insuficientă. Nu e cazul dvs, <span style="font-size:12pt">fără</span> actuatoare pe majoritatea buclelor (fără capi termostatați pe calorifere). Dacă va fi nevoie, vă rugăm să ne sunați: 0750465209, Bogdan. Nu e cazul Cluj-N., Craiova și limitrofe. <br><br><a href="https://www.sibotherm.com/" target="_blank">sibotherm.com</a> <br>Corina`
+    ]);
+
+    return { colleagueLabel: "#Co", replyPlain: plainBody, replyHtml: htmlBody };
   }
 
-  // 2. PROIECT PdC -> Corina (#Co)
+  // 2. PROIECT PdC -> șablon complet foaia 🙏🏻 + toate superlinkurile + Corina (#Co)
   if (category === "proiect_pdc") {
-    const dosarPlain = driveFolderUrl ? `dosarul (${driveFolderUrl})` : "dosarul";
-    const dosarHtml = driveFolderUrl
-      ? `<a href="${escapeHtml(driveFolderUrl)}">dosarul</a>`
-      : "dosarul";
-
-    const plainCore = [
+    const plainBody = [
       "🙏🏻 Mulțumim mult pentru plata proiectului PdC.",
-      `Dacă accesul în ${dosarPlain} dvs era limitat, după plată, va deveni permanent și pentru oricine are linkul dosarului. Puteți downloada, lista, comenta, trimite altora etc. Fără conectare la cont Google, puteți downloada, apoi lista.`,
+      "Dacă accesul în dosarul dvs era limitat, după plată, va deveni permanent și pentru oricine are linkul dosarului. Puteți downloada, lista, comenta, trimite altora etc. Fără conectare la cont Google, puteți downloada, apoi lista.",
+      ...(driveFolderUrl ? [`Dosarul dvs: ${driveFolderUrl}`] : []),
       "°",
       "Vă stăm la un mail sau telefon distanță.",
       "°",
-      "📢 Recomandare sibotherm.com (https://www.sibotherm.com/) amicilor dvs nu telefoane",
+      "📢 Recomandare sibotherm.com amicilor dvs nu telefoane",
       "Vă rugăm, direcționați amicii pe site sau mail, nu le dați numerele noastre de telefon, decât în cazul cumpărării unei PdC fără asistența noastră tehnică, fără montajul nostru.",
       "°",
       "🆘 Text ajutător versus pompa nu face față, garanția nu se acordă fără GPA (https://www.sibotherm.com/proiect-i-p-faq/)",
@@ -373,40 +482,33 @@ function renderFullPaymentTemplate({
       "⚠️ Atenție ° inginerul de service PdC aer-apă",
       "Frecvent, au fost cazuri când inginerul de service PdC spunea că nu se acordă garanție dacă nu există GPA și/sau puffer/vas tampon. Într-adevăr, instalația trebuie să aibă un volum minim de apă recirculat permanent 24/7 pentru descărcare termică la degivrare și pentru evitarea erorii date de fluxostat circulație insuficientă. Nu e cazul dvs, fără actuatoare pe majoritatea buclelor (fără capi termostatați pe calorifere).",
       "Dacă va fi nevoie, vă rugăm să ne sunați: 0750400196, Flavius.",
-      "Nu e cazul Cluj-N., Craiova și limitrofe."
+      "Nu e cazul Cluj-N., Craiova și limitrofe.",
+      "",
+      "sibotherm.com",
+      "Corina"
     ].join("\n");
 
-    const htmlCore = [
-      "<strong>🙏🏻 Mulțumim mult pentru plata proiectului PdC.</strong><br>",
-      `Dacă accesul în ${dosarHtml} dvs era limitat, după plată, va deveni permanent și pentru oricine are linkul dosarului. Puteți downloada, lista, comenta, trimite altora etc. Fără conectare la cont Google, puteți downloada, apoi lista.<br>`,
-      "°<br>",
-      "Vă stăm la un mail sau telefon distanță.<br>",
-      "°<br>",
-      '<strong>📢 Recomandare</strong> <a href="https://www.sibotherm.com/">sibotherm.com</a> amicilor dvs nu telefoane<br>',
-      "Vă rugăm, direcționați amicii pe site sau mail, nu le dați numerele noastre de telefon, decât în cazul cumpărării unei PdC fără asistența noastră tehnică, fără montajul nostru.<br>",
-      "°<br>",
-      '<strong>🆘 Text ajutător</strong> versus <a href="https://www.sibotherm.com/proiect-i-p-faq/">pompa nu face față, garanția nu se acordă fără GPA</a><br>',
-      "°<br>",
-      "<strong>⚠️ Atenție ° inginerul de service PdC aer-apă</strong><br>",
-      "Frecvent, au fost cazuri când inginerul de service PdC spunea că nu se acordă garanție dacă nu există GPA și/sau puffer/vas tampon. Într-adevăr, instalația trebuie să aibă un volum minim de apă recirculat permanent 24/7 pentru descărcare termică la degivrare și pentru evitarea erorii date de fluxostat circulație insuficientă. Nu e cazul dvs, <strong>fără</strong> actuatoare pe majoritatea buclelor (fără capi termostatați pe calorifere).<br>",
-      "Dacă va fi nevoie, vă rugăm să ne sunați: 0750400196, Flavius.<br>",
-      "Nu e cazul Cluj-N., Craiova și limitrofe."
-    ].join("");
+    if (isWhatsAppThread) {
+      return { colleagueLabel: "#Co", replyPlain: plainBody, replyHtml: "" };
+    }
 
-    return {
-      colleagueLabel: "#Co",
-      ...buildSignedBodies(plainCore, htmlCore, "#Co", isWhatsAppThread)
-    };
+    const htmlBody = buildSheetTableHtml("🙏🏻 Mulțumim mult pentru plata proiectului PdC. ", [
+      `Dacă accesul în ${dosarAnchorHtml} era limitat, după plată, va deveni permanent și pentru oricine are linkul dosarului. Puteți downloada, lista, comenta, trimite altora etc. Fără conectare la cont Google, puteți downloada, apoi lista. <br>°<br>Vă stăm la un mail sau telefon distanță. <br>°`,
+      `<span style="font-size:12pt">📢 Recomandare</span> <a href="https://www.sibotherm.com/" target="_blank">sibotherm.com</a> amicilor dvs nu telefoane<br>Vă rugăm, direcționați amicii pe site sau mail, nu le dați numerele noastre de telefon, decât în cazul cumpărării unei PdC fără asistența noastră tehnică, fără montajul nostru. <br>°<br><span style="font-size:12pt">🆘 Text ajutător</span> versus <a href="https://www.sibotherm.com/proiect-i-p-faq/" target="_blank">pompa nu face față, garanția nu se acordă fără GPA</a><br>°`,
+      `<span style="font-size:12pt">⚠️ Atenție ° inginerul de service PdC aer-apă</span><br>Frecvent, au fost cazuri când inginerul de service PdC spunea că nu se acordă garanție dacă nu există GPA și/sau puffer/vas tampon. Într-adevăr, instalația trebuie să aibă un volum minim de apă recirculat permanent 24/7 pentru descărcare termică la degivrare și pentru evitarea erorii date de fluxostat circulație insuficientă. Nu e cazul dvs, <span style="font-size:12pt">fără</span> actuatoare pe majoritatea buclelor (fără capi termostatați pe calorifere). <br>Dacă va fi nevoie, vă rugăm să ne sunați: 0750400196, Flavius. <br>Nu e cazul Cluj-N., Craiova și limitrofe. <br><br><a href="https://www.sibotherm.com/" target="_blank">sibotherm.com</a> <br>Corina`
+    ]);
+
+    return { colleagueLabel: "#Co", replyPlain: plainBody, replyHtml: htmlBody };
   }
 
-  // 3. LUCRĂRI sau MANOPERĂ -> Sonia (#So) + nota cu robineții la 6 luni
+  // 3. LUCRĂRI sau MANOPERĂ -> șablon complet foaia 🙏🏻 + nota robineți la 6 luni + Sonia (#So)
   if (category === "lucrari" || category === "manopera") {
     const title =
       category === "manopera"
         ? "🙏🏻 Vă mulțumim pentru plata manoperei."
         : "🙏🏻 Vă mulțumim pentru plata lucrărilor.";
 
-    const plainCore = [
+    const plainBody = [
       title,
       "Vă stăm la un mail sau telefon distanță și vă urăm mult spor în continuare.",
       "",
@@ -414,35 +516,46 @@ function renderFullPaymentTemplate({
       "",
       "Vă rugăm să închideți și să deschideți complet fiecare robinet de 3-4 ori, cel puțin o dată la 6 luni.",
       "",
-      "Indiferent de calitatea robinetului, între obturatorul sferic și garniturile de etanșare se pot forma depuneri care, în timp, îl pot gripa. După câțiva ani fără manevrare, robinetul poate deveni foarte greu de acționat manual, fiind necesare scule și existând riscul deteriorării mânerului sau tijei."
+      "Indiferent de calitatea robinetului, între obturatorul sferic și garniturile de etanșare se pot forma depuneri care, în timp, îl pot gripa. După câțiva ani fără manevrare, robinetul poate deveni foarte greu de acționat manual, fiind necesare scule și existând riscul deteriorării mânerului sau tijei.",
+      "",
+      "sibotherm.com",
+      "Sonia"
     ].join("\n");
 
-    const htmlCore = [
-      `<strong>${escapeHtml(title)}</strong><br>`,
-      "Vă stăm la un mail sau telefon distanță și vă urăm mult spor în continuare.<br><br>",
-      "<strong>Notă – robineții cu bilă din instalațiile sanitare, termice, de pompă de căldură, boiler și centrală pe gaz</strong><br><br>",
-      "Vă rugăm să închideți și să deschideți complet fiecare robinet de 3-4 ori, cel puțin o dată la 6 luni.<br><br>",
-      "Indiferent de calitatea robinetului, între obturatorul sferic și garniturile de etanșare se pot forma depuneri care, în timp, îl pot gripa. După câțiva ani fără manevrare, robinetul poate deveni foarte greu de acționat manual, fiind necesare scule și existând riscul deteriorării mânerului sau tijei."
-    ].join("");
+    if (isWhatsAppThread) {
+      return { colleagueLabel: "#So", replyPlain: plainBody, replyHtml: "" };
+    }
 
-    return {
-      colleagueLabel: "#So",
-      ...buildSignedBodies(plainCore, htmlCore, "#So", isWhatsAppThread)
-    };
+    const htmlBody = buildSheetTableHtml(`${escapeHtml(title)} `, [
+      `Vă stăm la un mail sau telefon distanță și vă urăm mult spor în continuare. <br><br>Notă – robineții cu bilă din instalațiile sanitare, termice, de pompă de căldură, boiler și centrală pe gaz<br><br>Vă rugăm să închideți și să deschideți complet fiecare robinet de 3-4 ori, cel puțin o dată la 6 luni.<br><br>Indiferent de calitatea robinetului, între obturatorul sferic și garniturile de etanșare se pot forma depuneri care, în timp, îl pot gripa. După câțiva ani fără manevrare, robinetul poate deveni foarte greu de acționat manual, fiind necesare scule și existând riscul deteriorării mânerului sau tijei.<br><br><a href="https://www.sibotherm.com/" target="_blank">sibotherm.com</a> <br>Sonia`
+    ]);
+
+    return { colleagueLabel: "#So", replyPlain: plainBody, replyHtml: htmlBody };
   }
 
-  // 4. ECHIPAMENTE / MATERIALE / FACTURĂ GENERALĂ
+  // 4. PdC / BOILER PdC / ECHIPAMENTE / MATERIALE / FACTURĂ GENERALĂ -> șablon foaia 🙏🏻
   const titleLine = getShortThankYouLine(category, invoiceCount);
-  const colleagueLabel =
-    category === "factura_generala" && isProjectOnlyThread ? "#Co" : "#So";
+  const isCorinaProjectInvoice =
+    (category === "factura_generala" || category === "materiale") && isProjectOnlyThread;
+  const colleagueLabel = isCorinaProjectInvoice ? "#Co" : "#So";
+  const signerName = colleagueLabel === "#Co" ? "Corina" : "Sonia";
 
-  const plainCore = `${titleLine}\nVă stăm la un mail sau telefon distanță.`;
-  const htmlCore = `<strong>${escapeHtml(titleLine)}</strong><br>Vă stăm la un mail sau telefon distanță.`;
+  const plainBody = [
+    titleLine,
+    "Vă stăm la un mail sau telefon distanță.",
+    "sibotherm.com",
+    signerName
+  ].join("\n");
 
-  return {
-    colleagueLabel,
-    ...buildSignedBodies(plainCore, htmlCore, colleagueLabel, isWhatsAppThread)
-  };
+  if (isWhatsAppThread) {
+    return { colleagueLabel, replyPlain: plainBody, replyHtml: "" };
+  }
+
+  const htmlBody = buildSheetTableHtml(`${escapeHtml(titleLine)} `, [
+    `Vă stăm la un mail sau telefon distanță. <br><a href="https://www.sibotherm.com/" target="_blank">sibotherm.com</a> <br>${signerName}`
+  ]);
+
+  return { colleagueLabel, replyPlain: plainBody, replyHtml: htmlBody };
 }
 
 async function classifyPaymentWithGemini({
@@ -464,20 +577,20 @@ REGULI STRICTE:
 
 2. Stabilirea exactă a categoriei paymentCategory (ce anume a plătit):
    - "proiect_ipat": factura plătită este pentru proiect tehnic IPAT / încălzire în pardoseală (ex.: „Factura dvs ° proiect”, „Factura dvs ° instalații” din dosar_proiect, fișier PDF cu „THERM... P25/P26”, Sibotherm SRL / Sibotherm LLC pentru proiect IPAT).
-   - "proiect_pdc": factura plătită este STRICT pentru proiect / breviar dimensionare pompă de căldură fără proiect IPAT (etichetă P⛽ fără P♨️, sau mențiune explicită „proiect PdC” / „dimensionare PdC”).
+   - "proiect_pdc": factura plătită este STRICT pentru proiect / breviar dimensionare pompă de căldură fără proiect IPAT (etichetă P⛽ fără P♨️, fișier „THERM... PdC26”, sau mențiune explicită „proiect PdC” / „dimensionare PdC”).
    - "pdc": factura plătită este pentru achiziția unei pompe de căldură („Factura dvs ° PdC”, Optim Sibo SRL / Sibotherm Supply SRL pentru pompă de căldură).
-   - "boiler_pdc": factura plătită este strict pentru un boiler cu pompă de căldură all-in-one („boiler cu PdC”).
+   - "boiler_pdc": factura plătită este strict pentru un boiler cu pompă de căldură all-in-one („Factura dvs ° boiler”, „boiler cu PdC”).
    - "ct_gaz": factura plătită este strict pentru o centrală termică pe gaz.
    - "echipamente": factura/facturile plătite acoperă mai multe echipamente principale împreună (ex.: pompă de căldură + boiler, fără a fi decontul final al lucrării de montaj).
-   - "lucrari": clientul achită decontul lucrărilor executate cu montaj Sibotherm — de exemplu „Factura dvs ° montaj + indirecte” / „diferență montaj + ind.” ÎMPREUNĂ cu „Factura dvs ° materiale”, SAU o factură finală de materiale/montaj după finalizarea unei lucrări (coduri client cu L25, L26, LP26, Lpdc26, etichete L♨️, L⛽, L🚿, L🅱️, L🔥).
-   - "manopera": clientul achită o singură factură strict de manoperă / montaj („Factura dvs ° montaj + indirecte”, Sibotherm Work / Sibotherm Design) și menționează explicit plata manoperei/montajului.
-   - "materiale": clientul achită strict un pachet de materiale („Factura dvs ° materiale”, Sibotherm Supply SRL) fără montaj Sibotherm (etichetă cM, comandă materiale) sau un avans explicit doar pentru materiale.
-   - "factura_generala": doar dacă din toate datele nu se poate determina deloc obiectul facturii achitate.
+   - "lucrari": clientul achită decontul lucrărilor executate cu montaj Sibotherm — de exemplu „Factura dvs ° montaj + indirecte” / „diferență montaj + ind.” (WORK / DESIGN / THERM) ÎMPREUNĂ cu sau DUPĂ „Factura dvs ° materiale”, SAU o factură finală după finalizarea unei lucrări (coduri client cu L25, L26, LP26, Lpdc26, etichete L♨️, L⛽, L🚿, L🅱️, L🔥).
+   - "manopera": clientul achită o singură factură strict de manoperă / montaj și menționează explicit plata manoperei.
+   - "materiale": clientul achită strict un pachet de materiale („Factura dvs ° materiale”, cod PM26 / etichetă cM, comandă materiale fără montaj Sibotherm).
+   - "factura_generala": doar pentru alte facturi punctuale (ex. asistență tehnică, proiect instalații sanitare PS26) sau când obiectul nu intră în categoriile de mai sus.
 
 3. Verificare întrebare tehnică în același mail:
-   - hasTechnicalQuestion = true DOAR dacă, pe lângă confirmarea plății, clientul pune și o întrebare tehnică / de proiectare / de șantier / de echipament sau cere o verificare tehnică la care trebuie răspuns ingineresc.
-   - Simplul salut, mulțumirile („Mulțumesc pentru promptitudine”), rugămintea „Vă rog să confirmați primirea plății” sau detaliile bancare NU sunt întrebări tehnice (hasTechnicalQuestion = false).
-   - Dacă hasTechnicalQuestion = true, pune în cleanTechnicalQuestion textul curat al întrebării/întrebărilor tehnice ale clientului (fără propoziția despre plată/OP).`;
+   - hasTechnicalQuestion = true DOAR dacă, pe lângă confirmarea plății, clientul pune și o întrebare tehnică / de proiectare / de șantier / de echipament la care trebuie răspuns ingineresc.
+   - Simplul salut, mulțumirile, rugămintea „Vă rog să confirmați primirea plății” sau detaliile bancare NU sunt întrebări tehnice (hasTechnicalQuestion = false).
+   - Dacă hasTechnicalQuestion = true, pune în cleanTechnicalQuestion textul curat al întrebării tehnice (fără propoziția despre plată/OP).`;
 
   const promptText = [
     `SUBIECT FIR: ${subject}`,
@@ -545,6 +658,7 @@ REGULI STRICTE:
 }
 
 async function inspectThreadForPayment({
+  oAuth2Client,
   gmail,
   gmailHelper,
   ai,
@@ -559,7 +673,6 @@ async function inspectThreadForPayment({
   threadLabelSet,
   isWhatsAppThread
 }) {
-  // Colectăm atașamentele din mesajele clientului rămase fără răspuns (după ultimul nostru SENT)
   const unansweredClientMsgs = [];
   for (let i = nonDraftMessages.length - 1; i >= 0; i--) {
     if ((nonDraftMessages[i].labelIds || []).includes("SENT")) break;
@@ -571,19 +684,14 @@ async function inspectThreadForPayment({
     extractAttachmentsFromPayload(m.id, m.payload, clientAttachments);
   }
 
-  // Verificăm ce facturi am trimis deja în firul curent
   const sentExcerpts = [];
   let hasSentInvoiceInThread = false;
-  let plansAlreadyDelivered = false;
   let lastSentWasAlreadyPaymentThankYou = false;
 
   for (let i = 0; i < nonDraftMessages.length; i++) {
     const m = nonDraftMessages[i];
     if (!(m.labelIds || []).includes("SENT")) continue;
     const body = repairMojibake(gmailHelper.extractBodyText(m.payload)).trim();
-    if (PLANS_ALREADY_DELIVERED_RX.test(body)) {
-      plansAlreadyDelivered = true;
-    }
     if (SENT_INVOICE_HINT_RX.test(body)) {
       hasSentInvoiceInThread = true;
       lastSentWasAlreadyPaymentThankYou = false;
@@ -601,7 +709,6 @@ async function inspectThreadForPayment({
     )
   );
 
-  // Pre-filtru rapid: nu consumăm niciun apel AI pe mailuri tehnice obișnuite fără indicii de plată
   const shouldInspectWithAi =
     textHasPaymentHint ||
     attNameHasPaymentHint ||
@@ -614,9 +721,8 @@ async function inspectThreadForPayment({
 
   let sentInvoiceContext = sentExcerpts.slice(-3).join("\n---\n");
   let sentAttachmentNames = collectSentAttachmentsNames(nonDraftMessages);
-  let driveFolderUrl = extractDriveFolderUrlFromSentMessages(nonDraftMessages);
+  let fallbackThreadFolderUrl = extractDriveFolderUrlFromSentMessages(nonDraftMessages);
 
-  // Dacă clientul a trimis OP-ul într-un fir nou (ex. direct din aplicația băncii), căutăm factura în firele recente
   if (!hasSentInvoiceInThread) {
     const crossCtx = await findRecentInvoiceContextAcrossThreads(
       gmail,
@@ -627,7 +733,7 @@ async function inspectThreadForPayment({
     if (crossCtx.hasRecentSentInvoice) {
       sentInvoiceContext = crossCtx.invoiceExcerpts;
       sentAttachmentNames = crossCtx.sentAttachmentNames;
-      if (!driveFolderUrl) driveFolderUrl = crossCtx.driveFolderUrl;
+      if (!fallbackThreadFolderUrl) fallbackThreadFolderUrl = crossCtx.driveFolderUrl;
     } else if (!textHasPaymentHint && !attNameHasPaymentHint) {
       return { isPaymentConfirmation: false };
     }
@@ -651,6 +757,23 @@ async function inspectThreadForPayment({
     return { isPaymentConfirmation: false };
   }
 
+  // Pentru proiecte (IPAT / PdC), căutăm în Google Drive dosarul clientului "@ mail_om oraș pdc"
+  let driveFolderUrl = fallbackThreadFolderUrl;
+  if (decision.paymentCategory === "proiect_ipat" || decision.paymentCategory === "proiect_pdc") {
+    const auth = resolveAuthClient(gmail, oAuth2Client);
+    const candidateEmails = collectCandidateClientEmails(
+      nonDraftMessages,
+      gmailHelper,
+      senderEmail,
+      sentAttachmentNames
+    );
+    driveFolderUrl = await findClientDriveFolderUrl({
+      auth,
+      candidateEmails,
+      fallbackThreadFolderUrl
+    });
+  }
+
   const isProjectOnlyThread =
     clientLabels.length > 0 &&
     clientLabels.every((l) => l === "P♨️" || l.startsWith("P♨️/") || l === "P⛽" || l === "P🚿");
@@ -659,21 +782,30 @@ async function inspectThreadForPayment({
     category: decision.paymentCategory,
     invoiceCount: decision.invoiceCount || 1,
     driveFolderUrl,
-    plansAlreadyDelivered,
     isProjectOnlyThread,
     isWhatsAppThread
   });
 
-  const shortThankYouPlain = getShortThankYouLine(
+  const baseShortLine = getShortThankYouLine(
     decision.paymentCategory,
     decision.invoiceCount || 1
   );
-  const shortThankYouHtml = `<strong>${escapeHtml(shortThankYouPlain)}</strong>`;
+  const isProjectPayment =
+    decision.paymentCategory === "proiect_ipat" || decision.paymentCategory === "proiect_pdc";
 
-  // Dacă există și o întrebare tehnică în același mail, returnăm fraza scurtă ca index.js să o combine cu SiboGPT (#Fl)
+  const shortThankYouPlain =
+    isProjectPayment && driveFolderUrl
+      ? `${baseShortLine}\nAccesul în dosarul dvs (${driveFolderUrl}) va deveni permanent după plată.`
+      : baseShortLine;
+
+  const shortThankYouHtml =
+    isProjectPayment && driveFolderUrl
+      ? `<strong>${escapeHtml(baseShortLine)}</strong><br>Accesul în <a href="${escapeHtml(driveFolderUrl)}" target="_blank">dosarul dvs</a> va deveni permanent după plată.`
+      : `<strong>${escapeHtml(baseShortLine)}</strong>`;
+
   if (decision.hasTechnicalQuestion && String(decision.cleanTechnicalQuestion || "").trim()) {
     console.log(
-      `💳+🔧 [PLATĂ + ÎNTREBARE TEHNICĂ] ${senderEmail} a confirmat plata (${decision.paymentCategory}) și a pus o întrebare tehnică. Combin mulțumirea scurtă cu SiboGPT (#Fl).`
+      `💳+🔧 [PLATĂ + ÎNTREBARE TEHNICĂ] ${senderEmail} a confirmat plata (${decision.paymentCategory}) și a pus o întrebare tehnică. Combin mulțumirea cu SiboGPT (#Fl).`
     );
     return {
       isPaymentConfirmation: true,
@@ -712,7 +844,6 @@ async function finalizeStandalonePaymentDraft({
 }) {
   const labelsToApply = new Set();
 
-  // Eticheta colegului: #Co la proiecte, #So la echipamente, materiale și lucrări
   if (
     fullTemplate.colleagueLabel &&
     (!threadLabelSet.has(fullTemplate.colleagueLabel) ||
@@ -721,7 +852,6 @@ async function finalizeStandalonePaymentDraft({
     labelsToApply.add(fullTemplate.colleagueLabel);
   }
 
-  // Nu adăugăm etichete de produs în plus; copiem doar etichetele deja avute dacă a deschis un fir nou fără etichete
   if (currentThreadBeneficiaryLabels.length === 0) {
     for (const lbl of clientLabels) {
       if (!threadLabelSet.has(lbl)) labelsToApply.add(lbl);
