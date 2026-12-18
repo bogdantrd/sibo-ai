@@ -16,8 +16,10 @@ const gmailHelper = require("./gmail");
 let temaProiect = null;
 try {
   temaProiect = require("./temaProiect");
-} catch (_err) {
-  // Modulul opțional temaProiect.js nu este încă prezent în repository
+} catch (err) {
+  if (err.code !== "MODULE_NOT_FOUND") {
+    console.warn(`⚠️ [TEMA PROIECT] Eroare la încărcarea modulului temaProiect.js: ${err.message}`);
+  }
 }
 
 const app = express();
@@ -60,7 +62,6 @@ const META_THINKING_RX = new RegExp(
   "i"
 );
 
-// Cuvinte funcționale strict englezești (fără omonime uzuale în română precum "in", "am", "are", "as")
 const EN_FUNCTION_WORDS_RX =
   /\b(my|me|our|you|your|their|the|was|were|been|being|have|has|had|does|did|will|would|shall|should|can|could|might|must|need|needs|needed|whether|from|with|without|however|therefore|because|although|though|while|since|across|between|through|about|into|within|this|that|these|those|which|what|when|where|who|how|why|if|and|but|not|than|then|very|just|also|only|even|still|already|always|never|often|usually|typically|generally|such|like|for|of|to|at|by)\b/gi;
 
@@ -173,8 +174,6 @@ function computeWordOverlapRatio(candidateParagraph, restOfText) {
 }
 
 function splitGluedThinkingBoundaries(text = "") {
-  // 1. Dacă un rând în engleză / cu meta-gândire este urmat printr-un singur \n de un rând în română,
-  // inserăm rând gol ca să fie tratate ca paragrafe distincte.
   const rawLines = String(text || "").split("\n");
   const rebuilt = [];
 
@@ -214,7 +213,6 @@ function stripThinkingDeterministic(input = "", question = "") {
     .map((p) => p.trim())
     .filter(Boolean);
 
-  // Caz rar în care gândirea în engleză și răspunsul în română au fost lipite în același paragraf fără newline
   if (paragraphs.length === 1 || (paragraphs.length === 2 && /^vă rog,\s*vedeți\b/i.test(paragraphs[1]))) {
     const first = paragraphs[0];
     const sentenceBoundaryRx = /([.?!])\s+(?=[A-ZĂÂÎȘȚ])/g;
@@ -256,9 +254,9 @@ function stripThinkingDeterministic(input = "", question = "") {
     }
   }
 
-  // 2. Scanăm tot prefixul (păstrând garantat cel puțin răspunsul final + eventualul rând „Vă rog, vedeți...”)
+  // 2. Scanăm prefixul pentru blocuri de gândire (engleză sau meta-analiză)
   const lastIsClosingLinkOnly =
-    paragraphs.length >= 2 &&
+    paragraphs.length >= 3 &&
     /^vă rog,\s*vedeți\b/i.test(paragraphs[paragraphs.length - 1]) &&
     paragraphs[paragraphs.length - 1].length < 260;
 
@@ -285,7 +283,7 @@ function stripThinkingDeterministic(input = "", question = "") {
     paragraphs = paragraphs.slice(lastDetectedThinkingIdx + 1);
   }
 
-  // 3. Elimină titlul bold (**Titlu**) + rezumatul gândirii în română dacă ideea este reluată în răspunsul final
+  // 3. Elimină titlul bold (**Titlu**) + rezumatul gândirii în română dacă ideea este reluată mai jos
   if (paragraphs.length >= 2 && /^\*\*[^*\n]{3,180}\*\*$/.test(paragraphs[0])) {
     const restAfterTitle = paragraphs.slice(1).join("\n\n");
     if (
@@ -320,84 +318,10 @@ function stripThinkingDeterministic(input = "", question = "") {
   return paragraphs.join("\n\n").trim();
 }
 
-async function cleanSiboGptAnswer(rawText = "", question = "") {
-  const preCleaned = stripThinkingDeterministic(repairMojibake(String(rawText || "")), question);
-  if (!preCleaned || isPingOnlyResponse(preCleaned)) return "";
-
-  const paragraphs = preCleaned
-    .split(/\n\s*\n/)
-    .map((p) => p.trim())
-    .filter(Boolean);
-
-  if (paragraphs.length <= 1) return preCleaned;
-
-  try {
-    const numberedParagraphs = paragraphs
-      .map((p, idx) => `[PARAGRAF ${idx}]\n${p}`)
-      .join("\n\n");
-
-    const promptContents = question
-      ? `ÎNTREBAREA CLIENTULUI:\n${question}\n\nTEXTUL RETURNAT DE SIBOGPT:\n${numberedParagraphs}`
-      : numberedParagraphs;
-
-    const promptConfig = {
-      systemInstruction: `Primești textul returnat de SiboGPT, împărțit în paragrafe numerotate de la 0 la ${paragraphs.length - 1}.
-Din cauza modului "thinking" din Gemini/WordPress AI Engine, la începutul textului pot apărea unul sau mai multe paragrafe de GÂNDIRE INTERNĂ înaintea răspunsului final destinat clientului:
-1. Paragrafe de gândire în ENGLEZĂ (ex.: „I need to evaluate...”, „From my experience...”, „The user asks...”, „Let's check...”) înaintea răspunsului final în ROMÂNĂ.
-2. Monolog intern în română la persoana I singular sau a III-a (ex.: „Trebuie să verific...”, „Din experiența mea...”, „Clientul întreabă...”, „Respect regulile...”) — răspunsul final Sibotherm se adresează direct clientului cu „dvs.” și la persoana I plural („propunem”, „sugerăm”).
-3. O primă ciornă-rezumat (cu sau fără titlu bold „**...**”) urmată de răspunsul final care reia aceeași explicație de la capăt și se încheie de regulă cu „Vă rog, vedeți...”.
-
-Returnează JSON cu "startParagraphIndex" = indexul exact al primului paragraf din RĂSPUNSUL FINAL destinat clientului:
-- Dacă primele paragrafe reprezintă gândire internă sau o dublură preliminară, returnează indexul unde începe răspunsul final curat.
-- Dacă textul începe deja direct cu răspunsul final către client (fără gândire și fără dublură), returnează 0.
-- Nu alege niciodată un index care ar lăsa doar rândul final „Vă rog, vedeți...”.`,
-      temperature: 0,
-      thinkingConfig: { thinkingBudget: 0 },
-      responseMimeType: "application/json",
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          startParagraphIndex: { type: Type.INTEGER }
-        },
-        required: ["startParagraphIndex"]
-      }
-    };
-
-    let res;
-    try {
-      res = await ai.models.generateContent({
-        model: "gemini-2.5-flash",
-        contents: promptContents,
-        config: promptConfig
-      });
-    } catch (_sdkErr) {
-      const { thinkingConfig, ...fallbackConfig } = promptConfig;
-      res = await ai.models.generateContent({
-        model: "gemini-2.5-flash",
-        contents: promptContents,
-        config: fallbackConfig
-      });
-    }
-
-    const jsonMatch = String(res.text || "").match(/\{[\s\S]*\}/);
-    if (jsonMatch) {
-      const parsed = JSON.parse(jsonMatch[0]);
-      const idx = Number(parsed.startParagraphIndex);
-      if (Number.isInteger(idx) && idx > 0 && idx < paragraphs.length) {
-        const candidateSlice = paragraphs.slice(idx).join("\n\n").trim();
-        const onlyClosingLink =
-          /^vă rog,\s*vedeți\b/i.test(candidateSlice) && paragraphs.length - idx <= 1;
-
-        if (candidateSlice && !onlyClosingLink) {
-          return stripThinkingDeterministic(candidateSlice, question);
-        }
-      }
-    }
-  } catch (err) {
-    console.warn(`⚠️ [CLEAN THINKING] Fallback determinist (${err.message})`);
-  }
-
-  return preCleaned;
+function cleanSiboGptAnswer(rawText = "", question = "") {
+  const cleaned = stripThinkingDeterministic(repairMojibake(String(rawText || "")), question);
+  if (!cleaned || isPingOnlyResponse(cleaned)) return "";
+  return cleaned;
 }
 
 async function querySiboGptSafe({ question, clientProfile, subject, retries = 1 }) {
@@ -413,7 +337,7 @@ async function querySiboGptSafe({ question, clientProfile, subject, retries = 1 
 
       console.log(`🔍 [SIBOGPT RAW] (${rawText.length} chr): ${rawText.slice(0, 220).replace(/\n/g, " ⏎ ")}...`);
 
-      const cleaned = await cleanSiboGptAnswer(rawText, question);
+      const cleaned = cleanSiboGptAnswer(rawText, question);
       if (cleaned) {
         console.log(`✂️ [SIBOGPT CURĂȚAT] (${cleaned.length} chr): ${cleaned.slice(0, 220).replace(/\n/g, " ⏎ ")}...`);
         return {
