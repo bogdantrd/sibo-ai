@@ -22,6 +22,15 @@ try {
   }
 }
 
+let multumirePlata = null;
+try {
+  multumirePlata = require("./multumirePlata");
+} catch (err) {
+  if (err.code !== "MODULE_NOT_FOUND") {
+    console.warn(`⚠️ [MULȚUMIRE PLATĂ] Eroare la încărcarea modulului multumirePlata.js: ${err.message}`);
+  }
+}
+
 const app = express();
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 
@@ -234,7 +243,6 @@ function stripThinkingDeterministic(input = "", question = "") {
   const tailText = paragraphs.slice(-2).join("\n\n");
   const expectRomanianAnswer = !questionIsEnglish && isPredominantlyRomanian(tailText);
 
-  // 1. Dacă apar două încheieri cu „Vă rog, vedeți...” (prima din ciornă/gândire, a doua din răspunsul final)
   const seeIndices = [];
   for (let i = 0; i < paragraphs.length; i++) {
     if (/vă rog,\s*vedeți\b/i.test(paragraphs[i])) {
@@ -254,7 +262,6 @@ function stripThinkingDeterministic(input = "", question = "") {
     }
   }
 
-  // 2. Scanăm prefixul pentru blocuri de gândire (engleză sau meta-analiză)
   const lastIsClosingLinkOnly =
     paragraphs.length >= 3 &&
     /^vă rog,\s*vedeți\b/i.test(paragraphs[paragraphs.length - 1]) &&
@@ -283,7 +290,6 @@ function stripThinkingDeterministic(input = "", question = "") {
     paragraphs = paragraphs.slice(lastDetectedThinkingIdx + 1);
   }
 
-  // 3. Elimină titlul bold (**Titlu**) + rezumatul gândirii în română dacă ideea este reluată mai jos
   if (paragraphs.length >= 2 && /^\*\*[^*\n]{3,180}\*\*$/.test(paragraphs[0])) {
     const restAfterTitle = paragraphs.slice(1).join("\n\n");
     if (
@@ -305,7 +311,6 @@ function stripThinkingDeterministic(input = "", question = "") {
     }
   }
 
-  // 4. Fără titlu bold: dacă primul paragraf nu are link HTML și este repetat aproape integral (>=68%) mai jos
   while (
     paragraphs.length >= 2 &&
     !/<a\s+href=/i.test(paragraphs[0]) &&
@@ -463,6 +468,20 @@ function buildDirectCopyPasteBodies(siboText, isWhatsAppThread) {
   };
 }
 
+function prependShortPaymentThankYou(replyPlain, replyHtml, shortPlain, shortHtml, isWhatsAppThread) {
+  const cleanPlain = `${shortPlain}\n\n${String(replyPlain || "").trim()}`;
+  if (isWhatsAppThread || !replyHtml) {
+    return { replyPlain: cleanPlain, replyHtml: "" };
+  }
+
+  const trimmedHtml = String(replyHtml).trim();
+  const wrappedHtml = /^<div\b[^>]*>/i.test(trimmedHtml)
+    ? trimmedHtml.replace(/^<div(\b[^>]*)>/i, `<div$1>${shortHtml}<br><br>`)
+    : `<div>${shortHtml}<br><br>${trimmedHtml}</div>`;
+
+  return { replyPlain: cleanPlain, replyHtml: wrappedHtml };
+}
+
 function hasAnyQuestionOrRequest(text = "") {
   const cleaned = repairMojibake(String(text || "")).trim();
   if (!cleaned) return false;
@@ -611,9 +630,106 @@ async function processThread(threadId, { force = false } = {}) {
     }
 
     const isWhatsAppThread = subject.includes("WhatsApp");
+    const lastRealMsgLabelSet = new Set(gmailHelper.getLabelNames(lastRealMsg.labelIds));
 
-    // PASUL 2 (activ automat dacă fișierul temaProiect.js este prezent în proiect)
-    if (temaProiect && typeof temaProiect.tryHandleTemaProiectThread === "function") {
+    // Colectăm contextul clientului și mesajele fără răspuns (folosite atât la Plăți, cât și la Pasul 1)
+    const contactName = gmailHelper.getContactByEmail(senderEmail);
+    const hasContactCode = CONTACT_CODE_REGEX.test(contactName);
+    const currentThreadBeneficiaryLabels = [...threadLabelSet].filter(isBeneficiaryLabel);
+
+    let latestHistoricalLabels = [];
+    let existingEmailThread = null;
+
+    if (currentThreadBeneficiaryLabels.length === 0) {
+      const historyCtx = await findLatestBeneficiaryContext(
+        senderEmail,
+        threadId,
+        isWhatsAppThread
+      );
+      latestHistoricalLabels = historyCtx.latestBeneficiaryLabels;
+      existingEmailThread = historyCtx.existingEmailThread;
+    }
+
+    const clientLabels =
+      currentThreadBeneficiaryLabels.length > 0
+        ? currentThreadBeneficiaryLabels
+        : latestHistoricalLabels;
+
+    const openedNewParallelThread =
+      !isWhatsAppThread &&
+      currentThreadBeneficiaryLabels.length === 0 &&
+      Boolean(existingEmailThread) &&
+      nonDraftMessages.length === 1;
+
+    const unansweredTexts = [];
+    for (let i = nonDraftMessages.length - 1; i >= 0; i--) {
+      if ((nonDraftMessages[i].labelIds || []).includes("SENT")) break;
+      const rawBody = repairMojibake(gmailHelper.extractBodyText(nonDraftMessages[i].payload)).trim();
+      const cleanBody = stripQuotedReply(rawBody);
+      if (cleanBody) unansweredTexts.unshift(cleanBody);
+    }
+    const unansweredCombined = unansweredTexts.filter(Boolean).join("\n\n").trim();
+
+    // MODUL MULȚUMIRE PLATĂ: Verifică dacă mesajul confirmă plata unei facturi (cu sau fără întrebare tehnică)
+    let combinedPaymentContext = null;
+    if (multumirePlata && typeof multumirePlata.inspectThreadForPayment === "function") {
+      try {
+        const payOutcome = await multumirePlata.inspectThreadForPayment({
+          gmail,
+          gmailHelper,
+          ai,
+          threadId,
+          nonDraftMessages,
+          lastRealMsg,
+          senderEmail,
+          subject,
+          unansweredCombined,
+          contactName,
+          clientLabels,
+          threadLabelSet,
+          isWhatsAppThread
+        });
+
+        if (payOutcome?.isPaymentConfirmation && !payOutcome.hasTechnicalQuestion) {
+          await multumirePlata.finalizeStandalonePaymentDraft({
+            gmail,
+            gmailHelper,
+            threadId,
+            lastRealMsg,
+            senderEmail,
+            subject,
+            isWhatsAppThread,
+            fullTemplate: payOutcome.fullTemplate,
+            currentThreadBeneficiaryLabels,
+            clientLabels,
+            threadLabelSet,
+            lastRealMsgLabelSet,
+            openedNewParallelThread,
+            outOfThreadLabel: OUT_OF_THREAD_LABEL
+          });
+          return {
+            status: "payment_thank_you_draft_created",
+            senderEmail,
+            subject,
+            paymentCategory: payOutcome.paymentCategory,
+            colleagueLabel: payOutcome.fullTemplate.colleagueLabel
+          };
+        }
+
+        if (payOutcome?.isPaymentConfirmation && payOutcome.hasTechnicalQuestion) {
+          combinedPaymentContext = payOutcome;
+        }
+      } catch (payErr) {
+        console.error(`⚠️ [MULȚUMIRE PLATĂ] Eroare în multumirePlata, continui fluxul normal: ${payErr.message}`);
+      }
+    }
+
+    // PASUL 2 (activ automat dacă fișierul temaProiect.js este prezent și nu e o plată combinată cu întrebare tehnică)
+    if (
+      !combinedPaymentContext &&
+      temaProiect &&
+      typeof temaProiect.tryHandleTemaProiectThread === "function"
+    ) {
       try {
         const temaOutcome = await temaProiect.tryHandleTemaProiectThread({
           oAuth2Client,
@@ -637,7 +753,6 @@ async function processThread(threadId, { force = false } = {}) {
     }
 
     // Verificăm cine a semnat ultimul nostru mail trimis (SENT) din acest fir
-    const lastRealMsgLabelSet = new Set(gmailHelper.getLabelNames(lastRealMsg.labelIds));
     let lastSentMsg = null;
     for (let i = nonDraftMessages.length - 1; i >= 0; i--) {
       if ((nonDraftMessages[i].labelIds || []).includes("SENT")) {
@@ -646,36 +761,14 @@ async function processThread(threadId, { force = false } = {}) {
       }
     }
 
-    let replyColleagueLabel = null;
-    if (lastSentMsg) {
+    let replyColleagueLabel = combinedPaymentContext ? "#Fl" : null;
+    if (!replyColleagueLabel && lastSentMsg) {
       const sentBody = repairMojibake(gmailHelper.extractBodyText(lastSentMsg.payload));
       replyColleagueLabel = detectColleagueLabelFromSentText(sentBody);
     }
 
-    // 1. Recunoaștere beneficiar: cod în Google Contacts SAU etichete reale deja existente în Gmail
-    const contactName = gmailHelper.getContactByEmail(senderEmail);
-    const hasContactCode = CONTACT_CODE_REGEX.test(contactName);
-    const currentThreadBeneficiaryLabels = [...threadLabelSet].filter(isBeneficiaryLabel);
-
-    let latestHistoricalLabels = [];
-    let existingEmailThread = null;
-
-    if (currentThreadBeneficiaryLabels.length === 0) {
-      const historyCtx = await findLatestBeneficiaryContext(
-        senderEmail,
-        threadId,
-        isWhatsAppThread
-      );
-      latestHistoricalLabels = historyCtx.latestBeneficiaryLabels;
-      existingEmailThread = historyCtx.existingEmailThread;
-    }
-
-    const clientLabels =
-      currentThreadBeneficiaryLabels.length > 0
-        ? currentThreadBeneficiaryLabels
-        : latestHistoricalLabels;
-
-    const isExistingBeneficiary = hasContactCode || clientLabels.length > 0;
+    const isExistingBeneficiary =
+      hasContactCode || clientLabels.length > 0 || Boolean(combinedPaymentContext);
 
     if (!isExistingBeneficiary) {
       if (replyColleagueLabel && !lastRealMsgLabelSet.has(replyColleagueLabel)) {
@@ -690,27 +783,11 @@ async function processThread(threadId, { force = false } = {}) {
       return { status: "non_beneficiary_skipped", senderEmail, colleagueLabel: replyColleagueLabel };
     }
 
-    // 2. Detectăm dacă beneficiarul a deschis un fir nou paralel (fără etichete pe firul nou)
-    const openedNewParallelThread =
-      !isWhatsAppThread &&
-      currentThreadBeneficiaryLabels.length === 0 &&
-      Boolean(existingEmailThread) &&
-      nonDraftMessages.length === 1;
-
     if (openedNewParallelThread) {
       console.log(
         `⚠️ [FIR NOU PARALEL] Beneficiarul ${senderEmail} a deschis un mail nou în loc să răspundă în firul existent (${existingEmailThread.threadId}). Copiez strict etichetele deja avute: ${clientLabels.join(", ")}`
       );
     }
-
-    const unansweredTexts = [];
-    for (let i = nonDraftMessages.length - 1; i >= 0; i--) {
-      if ((nonDraftMessages[i].labelIds || []).includes("SENT")) break;
-      const rawBody = repairMojibake(gmailHelper.extractBodyText(nonDraftMessages[i].payload)).trim();
-      const cleanBody = stripQuotedReply(rawBody);
-      if (cleanBody) unansweredTexts.unshift(cleanBody);
-    }
-    const unansweredCombined = unansweredTexts.filter(Boolean).join("\n\n").trim();
 
     const conversationText = nonDraftMessages
       .slice(-6)
@@ -725,11 +802,14 @@ async function processThread(threadId, { force = false } = {}) {
       .join("\n\n---\n\n");
 
     const clientProfile = describeClientProfile(contactName, clientLabels);
-    const rawQuestion = `${subject}\n${unansweredCombined}`.trim();
+    const questionForTech = combinedPaymentContext
+      ? combinedPaymentContext.cleanTechnicalQuestion
+      : unansweredCombined;
+    const rawQuestion = `${subject}\n${questionForTech}`.trim();
 
     let result;
 
-    if (!hasAnyQuestionOrRequest(unansweredCombined)) {
+    if (!hasAnyQuestionOrRequest(questionForTech)) {
       result = {
         isTechnicalQuestion: false,
         replyPlain: "",
@@ -738,7 +818,7 @@ async function processThread(threadId, { force = false } = {}) {
       };
     } else {
       const siboData = await querySiboGptSafe({
-        question: unansweredCombined || subject,
+        question: questionForTech || subject,
         clientProfile,
         subject,
         retries: 1
@@ -777,7 +857,7 @@ REGULI OBLIGATORII:
   - Pe fir WhatsApp (${isWhatsAppThread}), scrie și mai scurt, fără semnătură și lasă replyHtml gol ("").`;
 
         const response = await callGeminiWithFallback({
-          contents: `PROFIL BENEFICIAR:\n${clientProfile}\n\nSUBIECT FIR: ${subject}\n\nMESAJE CLIENT FĂRĂ RĂSPUNS:\n${unansweredCombined}\n\nISTORIC CONVERSAȚIE:\n${conversationText}\n\n${knowledgeContext}`,
+          contents: `PROFIL BENEFICIAR:\n${clientProfile}\n\nSUBIECT FIR: ${subject}\n\nMESAJE CLIENT FĂRĂ RĂSPUNS:\n${questionForTech}\n\nISTORIC CONVERSAȚIE:\n${conversationText}\n\n${knowledgeContext}`,
           config: {
             systemInstruction,
             temperature: 0.2,
@@ -800,12 +880,55 @@ REGULI OBLIGATORII:
       }
     }
 
-    // 3. Aplicare etichete:
-    // - #Fl / #Bo / #Co / #Că / #Ed / #So după semnătura ultimului nostru mail SENT din fir;
-    // - etichetele existente ale beneficiarului DOAR dacă firul curent nu avea deja etichete de beneficiar.
+    // Dacă fusese plată + presupusă întrebare tehnică, dar întrebarea nu s-a dovedit tehnică,
+    // salvăm șablonul complet de mulțumire (#Co / #So) ca plata să primească mereu răspuns.
+    if (!result.isTechnicalQuestion && combinedPaymentContext?.fallbackFullTemplate) {
+      await multumirePlata.finalizeStandalonePaymentDraft({
+        gmail,
+        gmailHelper,
+        threadId,
+        lastRealMsg,
+        senderEmail,
+        subject,
+        isWhatsAppThread,
+        fullTemplate: combinedPaymentContext.fallbackFullTemplate,
+        currentThreadBeneficiaryLabels,
+        clientLabels,
+        threadLabelSet,
+        lastRealMsgLabelSet,
+        openedNewParallelThread,
+        outOfThreadLabel: OUT_OF_THREAD_LABEL
+      });
+      return {
+        status: "payment_thank_you_draft_created",
+        senderEmail,
+        subject,
+        paymentCategory: combinedPaymentContext.paymentCategory,
+        colleagueLabel: combinedPaymentContext.fallbackFullTemplate.colleagueLabel
+      };
+    }
+
+    // Dacă avem atât confirmare de plată, cât și răspuns tehnic, adăugăm fraza scurtă de mulțumire sus
+    // și semnăm ca Flavius (#Fl).
+    if (result.isTechnicalQuestion && combinedPaymentContext) {
+      const merged = prependShortPaymentThankYou(
+        result.replyPlain,
+        result.replyHtml,
+        combinedPaymentContext.shortThankYouPlain,
+        combinedPaymentContext.shortThankYouHtml,
+        isWhatsAppThread
+      );
+      result.replyPlain = merged.replyPlain;
+      result.replyHtml = merged.replyHtml;
+    }
+
+    // 3. Aplicare etichete
     const labelsToApply = new Set();
 
-    if (replyColleagueLabel && !lastRealMsgLabelSet.has(replyColleagueLabel)) {
+    if (
+      replyColleagueLabel &&
+      (!threadLabelSet.has(replyColleagueLabel) || !lastRealMsgLabelSet.has(replyColleagueLabel))
+    ) {
       labelsToApply.add(replyColleagueLabel);
     }
 
@@ -832,7 +955,7 @@ REGULI OBLIGATORII:
       return { status: "not_technical", reason: result.reason };
     }
 
-    // 4. Salvare ciornă: în firul curent (implicit) SAU în firul deja început (dacă REPLY_IN_EXISTING_THREAD=true)
+    // 4. Salvare ciornă
     let targetThreadId = threadId;
     let targetLastMsg = lastRealMsg;
 
@@ -871,9 +994,10 @@ REGULI OBLIGATORII:
       `📝 [CIORNĂ BENEFICIAR CREATĂ] Salvată în firul ${targetThreadId} pentru ${senderEmail} („${subject}”)`
     );
     return {
-      status: "draft_created",
+      status: combinedPaymentContext ? "payment_and_technical_draft_created" : "draft_created",
       subject,
       threadId: targetThreadId,
+      paymentCategory: combinedPaymentContext?.paymentCategory || null,
       colleagueLabel: replyColleagueLabel,
       openedNewParallelThread
     };
@@ -931,7 +1055,9 @@ async function pollGmailHistory() {
 }
 
 app.get("/", (_req, res) =>
-  res.send(`Sibo-AI activ (Pasul 1${temaProiect ? " + Pasul 2 Temă proiect" : ""})`)
+  res.send(
+    `Sibo-AI activ (Pasul 1${temaProiect ? " + Temă proiect" : ""}${multumirePlata ? " + Mulțumire plată" : ""})`
+  )
 );
 
 app.get("/test", async (req, res) => {
