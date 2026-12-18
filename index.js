@@ -17,8 +17,10 @@ let temaProiect = null;
 try {
   temaProiect = require("./temaProiect");
 } catch (err) {
-  if (err.code !== "MODULE_NOT_FOUND") {
-    console.warn(`⚠️ [TEMA PROIECT] Eroare la încărcarea modulului temaProiect.js: ${err.message}`);
+  if (err.code === "MODULE_NOT_FOUND") {
+    console.warn("⚠️ [ATENȚIE] Fișierul temaProiect.js nu a fost găsit în repository.");
+  } else {
+    console.warn(`⚠️ [TEMA PROIECT] Eroare la încărcarea temaProiect.js: ${err.message}`);
   }
 }
 
@@ -26,8 +28,10 @@ let multumirePlata = null;
 try {
   multumirePlata = require("./multumirePlata");
 } catch (err) {
-  if (err.code !== "MODULE_NOT_FOUND") {
-    console.warn(`⚠️ [MULȚUMIRE PLATĂ] Eroare la încărcarea modulului multumirePlata.js: ${err.message}`);
+  if (err.code === "MODULE_NOT_FOUND") {
+    console.warn("⚠️ [ATENȚIE] Fișierul multumirePlata.js nu a fost găsit în repository (verifică P mare în nume).");
+  } else {
+    console.warn(`⚠️ [MULȚUMIRE PLATĂ] Eroare la încărcarea multumirePlata.js: ${err.message}`);
   }
 }
 
@@ -49,12 +53,14 @@ const pendingThreads = new Map();
 
 const EMAIL_SIGNATURE = "\n\n---\nsibotherm.com\nFlavius\n0750400196";
 
-// Opțional în .env: etichetă suplimentară pusă când beneficiarul deschide un fir nou (ex.: "Fir•nou")
 const OUT_OF_THREAD_LABEL = (process.env.OUT_OF_THREAD_LABEL || "").trim();
-
-// Opțional în .env: dacă este "true", când beneficiarul deschide un fir nou în loc să răspundă
-// în firul existent, ciorna de răspuns se salvează direct în firul deja început cu acel beneficiar.
 const REPLY_IN_EXISTING_THREAD = process.env.REPLY_IN_EXISTING_THREAD === "true";
+
+const MOBILE_SIGNATURE_LINES_RX =
+  /^[ \t]*(?:Yahoo Mail:\s*(?:Search,\s*organi[sz]e,\s*conquer|C[ăa]uta[țt]i,\s*organiza[țt]i,\s*cuceri[țt]i).*|Sent from (?:Yahoo Mail|my iPhone|my iPad|my Galaxy|Samsung\b|Outlook\b).*|Trimis (?:de pe|din) (?:iPhone|iPad|Yahoo Mail|Samsung|Android|Outlook|telefonul).*|Get Outlook for (?:iOS|Android).*)$/gim;
+
+const PURE_SHORT_PAYMENT_ONLY_RX =
+  /^(?:bun[ăa](?:\s+ziua)?[,.\s]*|salut[,.\s]*)?(?:am\s+)?(?:achitat|pl[ăa]tit|efectuat\s+plata|ata[șs]ez\s+(?:op(?:-ul)?|dovada\s+pl[ăa][țt]ii)|v[ăa]\s+ata[șs]ez\s+dovada\s+pl[ăa][țt]ii)(?:\s+(?:factura|facturile|proiectul))?[,.\s]*(?:v[ăa]\s+)?(?:mul[țt]umesc(?:\s+frumos|\s+mult)?[,.\s]*)?$/i;
 
 const META_THINKING_RX = new RegExp(
   [
@@ -119,27 +125,27 @@ function stripQuotedReply(text = "") {
   let raw = String(text || "").replace(/\r\n/g, "\n");
 
   const quoteSplitPatterns = [
-    /\n[^\n]{5,220}?\ba scris:\s*(?:\n|$)/i,
-    /\nOn\s+[^\n]{5,220}?\bwrote:\s*(?:\n|$)/i,
-    /\nOn\s+[\s\S]{5,250}?wrote:\s*\n/i,
-    /\n(?:În|Pe)\s+[\s\S]{5,250}?a scris:\s*\n/i,
-    /\n-{2,}\s*(?:Original Message|Mesaj original|Forwarded message|Mesaj redirecționat)\s*-{2,}/i,
-    /\n(?:From|De la):\s+[^\n]+\n(?:Sent|Date|Trimis|Data):\s+/i
+    /(?:^|\n)[ \t]*On\s+[\s\S]{5,320}?\bwrote:\s*(?:\n|$)/i,
+    /(?:^|\n)[ \t]*(?:În|Pe|La)\s+[\s\S]{5,320}?\ba scris:\s*(?:\n|$)/i,
+    /(?:^|\n)[ \t]*[^\n]{5,240}?\ba scris:\s*(?:\n|$)/i,
+    /(?:^|\n)[ \t]*-{2,}\s*(?:Original Message|Mesaj original|Forwarded message|Mesaj redirecționat)\s*-{2,}/i,
+    /(?:^|\n)[ \t]*(?:From|De la|Expeditor):\s+[^\n]+\n[ \t]*(?:Sent|Date|Trimis|Data|To|Către):\s+/i
   ];
 
   for (const rx of quoteSplitPatterns) {
     const match = rx.exec(raw);
-    if (match && match.index > 0) {
+    if (match) {
       raw = raw.slice(0, match.index);
     }
   }
+
+  raw = raw.replace(MOBILE_SIGNATURE_LINES_RX, "");
 
   const lines = raw
     .split("\n")
     .filter((line) => !line.trim().startsWith(">"));
 
-  const cleaned = lines.join("\n").replace(/\n{3,}/g, "\n\n").trim();
-  return cleaned || String(text || "").trim();
+  return lines.join("\n").replace(/\n{3,}/g, "\n\n").trim();
 }
 
 function isPingOnlyResponse(text = "") {
@@ -485,6 +491,7 @@ function prependShortPaymentThankYou(replyPlain, replyHtml, shortPlain, shortHtm
 function hasAnyQuestionOrRequest(text = "") {
   const cleaned = repairMojibake(String(text || "")).trim();
   if (!cleaned) return false;
+  if (PURE_SHORT_PAYMENT_ONLY_RX.test(cleaned.replace(/\s+/g, " "))) return false;
   if (cleaned.includes("?")) return true;
   return cleaned.replace(/\s+/g, " ").length >= 12;
 }
@@ -590,14 +597,25 @@ async function callGeminiWithFallback(params) {
   }
 }
 
-async function processThread(threadId, { force = false } = {}) {
+async function processThread(threadId, { force = false, ignoreTrailingSent = false } = {}) {
   try {
     const threadRes = await gmail.users.threads.get({ userId: "me", id: threadId, format: "FULL" });
     const messages = threadRes.data.messages || [];
     if (!messages.length) return { status: "empty" };
 
-    const nonDraftMessages = messages.filter((m) => !(m.labelIds || []).includes("DRAFT"));
+    let nonDraftMessages = messages.filter((m) => !(m.labelIds || []).includes("DRAFT"));
     if (!nonDraftMessages.length) return { status: "only_draft" };
+
+    // Doar pentru testare manuală (?ignoreSent=1), ignorăm răspunsurile SENT de la finalul firului
+    if (ignoreTrailingSent) {
+      while (
+        nonDraftMessages.length > 0 &&
+        (nonDraftMessages[nonDraftMessages.length - 1].labelIds || []).includes("SENT")
+      ) {
+        nonDraftMessages.pop();
+      }
+      if (!nonDraftMessages.length) return { status: "only_sent" };
+    }
 
     const lastRealMsg = nonDraftMessages[nonDraftMessages.length - 1];
     if ((lastRealMsg.labelIds || []).includes("SENT")) {
@@ -632,7 +650,6 @@ async function processThread(threadId, { force = false } = {}) {
     const isWhatsAppThread = subject.includes("WhatsApp");
     const lastRealMsgLabelSet = new Set(gmailHelper.getLabelNames(lastRealMsg.labelIds));
 
-    // Colectăm contextul clientului și mesajele fără răspuns (folosite atât la Plăți, cât și la Pasul 1)
     const contactName = gmailHelper.getContactByEmail(senderEmail);
     const hasContactCode = CONTACT_CODE_REGEX.test(contactName);
     const currentThreadBeneficiaryLabels = [...threadLabelSet].filter(isBeneficiaryLabel);
@@ -670,11 +687,12 @@ async function processThread(threadId, { force = false } = {}) {
     }
     const unansweredCombined = unansweredTexts.filter(Boolean).join("\n\n").trim();
 
-    // MODUL MULȚUMIRE PLATĂ: Verifică dacă mesajul confirmă plata unei facturi (cu sau fără întrebare tehnică)
+    // MODUL MULȚUMIRE PLATĂ (#Co la proiecte, #So la echipamente/lucrări, #Fl dacă are și întrebare tehnică)
     let combinedPaymentContext = null;
     if (multumirePlata && typeof multumirePlata.inspectThreadForPayment === "function") {
       try {
         const payOutcome = await multumirePlata.inspectThreadForPayment({
+          oAuth2Client,
           gmail,
           gmailHelper,
           ai,
@@ -705,6 +723,8 @@ async function processThread(threadId, { force = false } = {}) {
             threadLabelSet,
             lastRealMsgLabelSet,
             openedNewParallelThread,
+            existingEmailThread,
+            replyInExistingThread: REPLY_IN_EXISTING_THREAD,
             outOfThreadLabel: OUT_OF_THREAD_LABEL
           });
           return {
@@ -720,11 +740,11 @@ async function processThread(threadId, { force = false } = {}) {
           combinedPaymentContext = payOutcome;
         }
       } catch (payErr) {
-        console.error(`⚠️ [MULȚUMIRE PLATĂ] Eroare în multumirePlata, continui fluxul normal: ${payErr.message}`);
+        console.error(`⚠️ [MULȚUMIRE PLATĂ] Eroare în multumirePlata: ${payErr.message}`);
       }
     }
 
-    // PASUL 2 (activ automat dacă fișierul temaProiect.js este prezent și nu e o plată combinată cu întrebare tehnică)
+    // PASUL 2: Verificare Temă proiect IPAT (P♨️ + #Co)
     if (
       !combinedPaymentContext &&
       temaProiect &&
@@ -752,7 +772,7 @@ async function processThread(threadId, { force = false } = {}) {
       }
     }
 
-    // Verificăm cine a semnat ultimul nostru mail trimis (SENT) din acest fir
+    // PASUL 1: Beneficiari existenți + suport tehnic SiboGPT
     let lastSentMsg = null;
     for (let i = nonDraftMessages.length - 1; i >= 0; i--) {
       if ((nonDraftMessages[i].labelIds || []).includes("SENT")) {
@@ -814,7 +834,7 @@ async function processThread(threadId, { force = false } = {}) {
         isTechnicalQuestion: false,
         replyPlain: "",
         replyHtml: "",
-        reason: "Mesaj scurt fără întrebare tehnică"
+        reason: "Mesaj scurt sau confirmare simplă fără întrebare tehnică"
       };
     } else {
       const siboData = await querySiboGptSafe({
@@ -880,8 +900,6 @@ REGULI OBLIGATORII:
       }
     }
 
-    // Dacă fusese plată + presupusă întrebare tehnică, dar întrebarea nu s-a dovedit tehnică,
-    // salvăm șablonul complet de mulțumire (#Co / #So) ca plata să primească mereu răspuns.
     if (!result.isTechnicalQuestion && combinedPaymentContext?.fallbackFullTemplate) {
       await multumirePlata.finalizeStandalonePaymentDraft({
         gmail,
@@ -897,6 +915,8 @@ REGULI OBLIGATORII:
         threadLabelSet,
         lastRealMsgLabelSet,
         openedNewParallelThread,
+        existingEmailThread,
+        replyInExistingThread: REPLY_IN_EXISTING_THREAD,
         outOfThreadLabel: OUT_OF_THREAD_LABEL
       });
       return {
@@ -908,8 +928,6 @@ REGULI OBLIGATORII:
       };
     }
 
-    // Dacă avem atât confirmare de plată, cât și răspuns tehnic, adăugăm fraza scurtă de mulțumire sus
-    // și semnăm ca Flavius (#Fl).
     if (result.isTechnicalQuestion && combinedPaymentContext) {
       const merged = prependShortPaymentThankYou(
         result.replyPlain,
@@ -922,7 +940,6 @@ REGULI OBLIGATORII:
       result.replyHtml = merged.replyHtml;
     }
 
-    // 3. Aplicare etichete
     const labelsToApply = new Set();
 
     if (
@@ -955,7 +972,6 @@ REGULI OBLIGATORII:
       return { status: "not_technical", reason: result.reason };
     }
 
-    // 4. Salvare ciornă
     let targetThreadId = threadId;
     let targetLastMsg = lastRealMsg;
 
@@ -1064,6 +1080,7 @@ app.get("/test", async (req, res) => {
   try {
     const email = (req.query.email || "").trim();
     if (!email) return res.status(400).send("Adaugă ?email=adresa@exemplu.com");
+    const ignoreTrailingSent = req.query.ignoreSent === "1" || req.query.ignoreSent === "true";
     const list = await gmail.users.threads.list({
       userId: "me",
       q: `from:${email} -subject:SMSForwarder`,
@@ -1071,7 +1088,7 @@ app.get("/test", async (req, res) => {
     });
     const threadId = list.data.threads?.[0]?.id;
     if (!threadId) return res.status(404).send(`Nu am găsit fir de la ${email}`);
-    const outcome = await processThread(threadId, { force: true });
+    const outcome = await processThread(threadId, { force: true, ignoreTrailingSent });
     res.json(outcome);
   } catch (e) {
     res.status(500).json({ error: e.message });
@@ -1082,6 +1099,7 @@ app.get("/test-tema", async (req, res) => {
   try {
     const email = (req.query.email || "").trim();
     if (!email) return res.status(400).send("Adaugă ?email=adresa@exemplu.com");
+    const ignoreTrailingSent = req.query.ignoreSent === "1" || req.query.ignoreSent === "true";
     if (temaProiect && typeof temaProiect.refreshTemaResponses === "function") {
       await temaProiect.refreshTemaResponses(oAuth2Client, { force: true });
     }
@@ -1092,7 +1110,7 @@ app.get("/test-tema", async (req, res) => {
     });
     const threadId = list.data.threads?.[0]?.id;
     if (!threadId) return res.status(404).send(`Nu am găsit fir de la ${email}`);
-    const outcome = await processThread(threadId, { force: true });
+    const outcome = await processThread(threadId, { force: true, ignoreTrailingSent });
     res.json(outcome);
   } catch (e) {
     res.status(500).json({ error: e.message });
@@ -1102,6 +1120,9 @@ app.get("/test-tema", async (req, res) => {
 const PORT = process.env.PORT || 10000;
 app.listen(PORT, async () => {
   console.log(`🚀 Sibo-AI pornit pe portul ${PORT}`);
+  console.log(
+    `🧩 [MODULE ACTIVE] Pasul 1 (Beneficiari): DA | Temă proiect: ${temaProiect ? "DA" : "LIPSĂ"} | Mulțumire plată: ${multumirePlata ? "DA" : "LIPSĂ"}`
+  );
   const profile = await gmail.users.getProfile({ userId: "me" });
   lastHistoryId = profile.data.historyId;
   await gmailHelper.syncMetadata(oAuth2Client);
