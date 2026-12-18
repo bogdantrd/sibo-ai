@@ -13,6 +13,13 @@ const { refreshKnowledge, getKnowledgeForQuery } = require("./knowledge");
 const { querySiboGptMcp } = require("./sibogptMcp");
 const gmailHelper = require("./gmail");
 
+let temaProiect = null;
+try {
+  temaProiect = require("./temaProiect");
+} catch (_err) {
+  // Modulul opțional temaProiect.js nu este încă prezent în repository
+}
+
 const app = express();
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 
@@ -38,8 +45,54 @@ const OUT_OF_THREAD_LABEL = (process.env.OUT_OF_THREAD_LABEL || "").trim();
 // în firul existent, ciorna de răspuns se salvează direct în firul deja început cu acel beneficiar.
 const REPLY_IN_EXISTING_THREAD = process.env.REPLY_IN_EXISTING_THREAD === "true";
 
-const META_THINKING_RX =
-  /(^\*{0,2}(rezumatul gândurilor|gândire|thinking|thought summary|analiza cererii|calculul costurilor)\b|\b(analizez|analizând)\s+(cererea|întrebarea|mesajul|solicitarea|datele|contextul)\b|\b(cererea|întrebarea)\s+(utilizatorului|beneficiarului|clientului)\b|\b(utilizatorul|beneficiarul|clientul)\s+(întreabă|dorește|cere|solicită|vrea să știe|menționează)\b|\bam în vedere\b|\biau în calcul\b|\brețin că\b|\brespect regulile\b|\bregulile stricte de redactare\b|\bfără semne de exclamare\b|\bfără introducere sau încheiere\b|\bghilimele românești\b|\bidentific două variante\b|\bam determinat costurile\b|\bformula\s+[„"]vă rog,\s*vedeți|\bthe user is asking\b|\banalyzing the request\b|\baccording to the rules\b)/i;
+const META_THINKING_RX = new RegExp(
+  [
+    "^\\*{0,2}(rezumatul gândurilor|gândire|gandire|thinking|thought summary|thoughts|analiza cererii|calculul costurilor)\\b",
+    "\\b(i\\s+(need|should|must|will|have|want|can|am\\s+going)\\s+to|i'll|i'm\\s+going\\s+to|let's\\s+(check|evaluate|analyze|look|see|draft|verify|calculate|review)|let\\s+me\\s+(check|evaluate|analyze|verify|see)|from\\s+my\\s+experience|in\\s+my\\s+experience|the\\s+(user|client|customer)\\s+(is\\s+asking|asks|wants|needs|mentions)|analyzing\\s+the\\s+request|looking\\s+at\\s+the\\s+(embeddings|articles|context|rules|prompt|sitemap)|according\\s+to\\s+the\\s+(rules|prompt|instructions|embeddings))\\b",
+    "\\b(trebuie\\s+să\\s+(evaluez|verific|analizez|răspund|explic|calculez|menționez|stabilesc|determin|ofer|clarific|respect|evit|caut)|am\\s+nevoie\\s+să\\s+(evaluez|verific|analizez|răspund|calculez)|voi\\s+(evalua|verifica|analiza|răspunde|explica|calcula|menționa|folosi|evita)|nu\\s+voi\\s+(folosi|menționa|recomanda|include)|din\\s+experiența\\s+mea|în\\s+experiența\\s+mea)\\b",
+    "\\b(analizez|analizând)\\s+(cererea|întrebarea|mesajul|solicitarea|datele|contextul)\\b",
+    "\\b(cererea|întrebarea)\\s+(utilizatorului|beneficiarului|clientului)\\b",
+    "\\b(utilizatorul|beneficiarul|clientul)\\s+(întreabă|dorește|cere|solicită|vrea\\s+să\\s+știe|menționează)\\b",
+    "\\b(am\\s+în\\s+vedere|iau\\s+în\\s+calcul|rețin\\s+că|respect\\s+regulile|regulile\\s+stricte\\s+de\\s+redactare|conform\\s+(promptului|instrucțiunilor|embedding-?urilor))\\b",
+    "\\b(fără\\s+semne?\\s+de\\s+exclamare|fără\\s+semnul\\s+exclamării|fără\\s+introducere\\s+(și|sau)\\s+încheiere|ghilimele\\s+românești|identific\\s+două\\s+variante|am\\s+determinat\\s+costurile)\\b",
+    "\\bformula\\s+[„\"']vă\\s+rog,\\s*vedeți"
+  ].join("|"),
+  "i"
+);
+
+// Cuvinte funcționale strict englezești (fără omonime uzuale în română precum "in", "am", "are", "as")
+const EN_FUNCTION_WORDS_RX =
+  /\b(my|me|our|you|your|their|the|was|were|been|being|have|has|had|does|did|will|would|shall|should|can|could|might|must|need|needs|needed|whether|from|with|without|however|therefore|because|although|though|while|since|across|between|through|about|into|within|this|that|these|those|which|what|when|where|who|how|why|if|and|but|not|than|then|very|just|also|only|even|still|already|always|never|often|usually|typically|generally|such|like|for|of|to|at|by)\b/gi;
+
+const RO_INDICATOR_WORDS_RX =
+  /\b(este|sunt|pentru|dacă|daca|când|cand|fără|fara|până|pana|către|catre|doar|după|dupa|între|intre|prin|spre|decât|decat|adică|adica|însă|insa|deoarece|dvs|dumneavoastră|vă|vedeți|vedeti|rog|rugăm|propunem|sugerăm|trebuie|poate|putem|puteți|avem|aveți|acest|această|aceasta|aceste|încălzire|incalzire|pardoseală|pardoseala|căldură|caldura|apă|apa|pompă|pompa|temperatură|temperatura|persoane|litri)\b/gi;
+
+function countLanguageSignals(str = "") {
+  const cleaned = String(str || "")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/https?:\/\/\S+/gi, " ");
+
+  const enMatches = cleaned.match(EN_FUNCTION_WORDS_RX) || [];
+  const roWordMatches = cleaned.match(RO_INDICATOR_WORDS_RX) || [];
+  const roDiacriticWords = cleaned
+    .split(/\s+/)
+    .filter((w) => /[ăâîșțĂÂÎȘȚ]/.test(w));
+
+  return {
+    enScore: enMatches.length,
+    roScore: roWordMatches.length + roDiacriticWords.length
+  };
+}
+
+function isPredominantlyEnglish(str = "") {
+  const { enScore, roScore } = countLanguageSignals(str);
+  return enScore >= 3 && enScore >= Math.max(3, Math.ceil(roScore * 1.8));
+}
+
+function isPredominantlyRomanian(str = "") {
+  const { enScore, roScore } = countLanguageSignals(str);
+  return roScore >= 2 && roScore > enScore;
+}
 
 function repairMojibake(str = "") {
   const input = String(str || "");
@@ -119,7 +172,30 @@ function computeWordOverlapRatio(candidateParagraph, restOfText) {
   return hits / wordsA.length;
 }
 
-function stripThinkingDeterministic(input = "") {
+function splitGluedThinkingBoundaries(text = "") {
+  // 1. Dacă un rând în engleză / cu meta-gândire este urmat printr-un singur \n de un rând în română,
+  // inserăm rând gol ca să fie tratate ca paragrafe distincte.
+  const rawLines = String(text || "").split("\n");
+  const rebuilt = [];
+
+  for (let i = 0; i < rawLines.length; i++) {
+    const cur = rawLines[i];
+    rebuilt.push(cur);
+
+    const next = rawLines[i + 1];
+    if (cur.trim() && next && next.trim()) {
+      const curIsThinkingOrEn = META_THINKING_RX.test(cur) || isPredominantlyEnglish(cur);
+      const nextIsRo = isPredominantlyRomanian(next) && !isPredominantlyEnglish(next);
+      if (curIsThinkingOrEn && nextIsRo) {
+        rebuilt.push("");
+      }
+    }
+  }
+
+  return rebuilt.join("\n");
+}
+
+function stripThinkingDeterministic(input = "", question = "") {
   let clean = String(input || "")
     .replace(/\r\n/g, "\n")
     .replace(/<think\b[^>]*>[\s\S]*?<\/think>/gi, "")
@@ -131,13 +207,36 @@ function stripThinkingDeterministic(input = "") {
 
   if (!clean) return "";
 
+  clean = splitGluedThinkingBoundaries(clean);
+
   let paragraphs = clean
     .split(/\n\s*\n/)
     .map((p) => p.trim())
     .filter(Boolean);
 
+  // Caz rar în care gândirea în engleză și răspunsul în română au fost lipite în același paragraf fără newline
+  if (paragraphs.length === 1 || (paragraphs.length === 2 && /^vă rog,\s*vedeți\b/i.test(paragraphs[1]))) {
+    const first = paragraphs[0];
+    const sentenceBoundaryRx = /([.?!])\s+(?=[A-ZĂÂÎȘȚ])/g;
+    let match;
+    while ((match = sentenceBoundaryRx.exec(first)) !== null) {
+      const splitPos = match.index + 1;
+      const left = first.slice(0, splitPos).trim();
+      const right = first.slice(splitPos).trim();
+      if (isPredominantlyEnglish(left) && isPredominantlyRomanian(right)) {
+        paragraphs = [left, right, ...paragraphs.slice(1)];
+        break;
+      }
+    }
+  }
+
   if (paragraphs.length <= 1) return clean;
 
+  const questionIsEnglish = question ? isPredominantlyEnglish(question) : false;
+  const tailText = paragraphs.slice(-2).join("\n\n");
+  const expectRomanianAnswer = !questionIsEnglish && isPredominantlyRomanian(tailText);
+
+  // 1. Dacă apar două încheieri cu „Vă rog, vedeți...” (prima din ciornă/gândire, a doua din răspunsul final)
   const seeIndices = [];
   for (let i = 0; i < paragraphs.length; i++) {
     if (/vă rog,\s*vedeți\b/i.test(paragraphs[i])) {
@@ -150,16 +249,43 @@ function stripThinkingDeterministic(input = "") {
     if (
       /^\*\*[^*\n]{3,180}\*\*$/.test(paragraphs[0]) ||
       META_THINKING_RX.test(firstBlock) ||
+      (expectRomanianAnswer && isPredominantlyEnglish(firstBlock)) ||
       computeWordOverlapRatio(firstBlock, secondBlock) >= 0.45
     ) {
       paragraphs = paragraphs.slice(seeIndices[0] + 1);
     }
   }
 
-  while (paragraphs.length > 1 && META_THINKING_RX.test(paragraphs[0])) {
-    paragraphs.shift();
+  // 2. Scanăm tot prefixul (păstrând garantat cel puțin răspunsul final + eventualul rând „Vă rog, vedeți...”)
+  const lastIsClosingLinkOnly =
+    paragraphs.length >= 2 &&
+    /^vă rog,\s*vedeți\b/i.test(paragraphs[paragraphs.length - 1]) &&
+    paragraphs[paragraphs.length - 1].length < 260;
+
+  const maxThinkingIdx = lastIsClosingLinkOnly
+    ? paragraphs.length - 3
+    : paragraphs.length - 2;
+
+  let lastDetectedThinkingIdx = -1;
+  for (let i = 0; i <= maxThinkingIdx; i++) {
+    const p = paragraphs[i];
+    const isMeta = META_THINKING_RX.test(p);
+    const isEnglishBeforeRomanian = expectRomanianAnswer && isPredominantlyEnglish(p);
+    const isEnglishBoldTitle =
+      expectRomanianAnswer &&
+      /^\*\*[^*\n]{3,180}\*\*$/.test(p) &&
+      countLanguageSignals(p).roScore === 0;
+
+    if (isMeta || isEnglishBeforeRomanian || isEnglishBoldTitle) {
+      lastDetectedThinkingIdx = i;
+    }
   }
 
+  if (lastDetectedThinkingIdx >= 0) {
+    paragraphs = paragraphs.slice(lastDetectedThinkingIdx + 1);
+  }
+
+  // 3. Elimină titlul bold (**Titlu**) + rezumatul gândirii în română dacă ideea este reluată în răspunsul final
   if (paragraphs.length >= 2 && /^\*\*[^*\n]{3,180}\*\*$/.test(paragraphs[0])) {
     const restAfterTitle = paragraphs.slice(1).join("\n\n");
     if (
@@ -181,11 +307,12 @@ function stripThinkingDeterministic(input = "") {
     }
   }
 
+  // 4. Fără titlu bold: dacă primul paragraf nu are link HTML și este repetat aproape integral (>=68%) mai jos
   while (
     paragraphs.length >= 2 &&
     !/<a\s+href=/i.test(paragraphs[0]) &&
     !/^vă rog,\s*vedeți\b/i.test(paragraphs[1]) &&
-    computeWordOverlapRatio(paragraphs[0], paragraphs.slice(1).join("\n\n")) >= 0.58
+    computeWordOverlapRatio(paragraphs[0], paragraphs.slice(1).join("\n\n")) >= 0.68
   ) {
     paragraphs.shift();
   }
@@ -193,38 +320,46 @@ function stripThinkingDeterministic(input = "") {
   return paragraphs.join("\n\n").trim();
 }
 
-async function cleanSiboGptAnswer(rawText = "") {
-  const preCleaned = stripThinkingDeterministic(repairMojibake(String(rawText || "")));
+async function cleanSiboGptAnswer(rawText = "", question = "") {
+  const preCleaned = stripThinkingDeterministic(repairMojibake(String(rawText || "")), question);
   if (!preCleaned || isPingOnlyResponse(preCleaned)) return "";
 
-  const rawLines = preCleaned.split("\n");
-  const entries = rawLines
-    .map((line, rawIdx) => ({ rawIdx, trimmed: line.trim() }))
-    .filter((e) => e.trimmed.length > 0);
+  const paragraphs = preCleaned
+    .split(/\n\s*\n/)
+    .map((p) => p.trim())
+    .filter(Boolean);
 
-  if (entries.length <= 1) return preCleaned;
+  if (paragraphs.length <= 1) return preCleaned;
 
   try {
-    const numberedLines = entries
-      .map((e, idx) => `[${idx}] ${e.trimmed}`)
-      .join("\n");
+    const numberedParagraphs = paragraphs
+      .map((p, idx) => `[PARAGRAF ${idx}]\n${p}`)
+      .join("\n\n");
+
+    const promptContents = question
+      ? `ÎNTREBAREA CLIENTULUI:\n${question}\n\nTEXTUL RETURNAT DE SIBOGPT:\n${numberedParagraphs}`
+      : numberedParagraphs;
 
     const promptConfig = {
-      systemInstruction: `Primești răspunsul brut de la SiboGPT, împărțit pe linii numerotate de la 0 la ${entries.length - 1}.
-Uneori, din cauza modului "thinking", la începutul textului rămân linii de gândire internă, meta-analiză sau o primă versiune-rezumat (de ex. un titlu bold „**...**” urmat de un rezumat fără tag-uri HTML <a href>, după care RĂSPUNSUL FINAL reia explicația de la început și se termină de regulă cu „Vă rog, vedeți <a href="...">...</a>”).
-Returnează JSON cu "startEntryIndex" = indexul exact al primei linii din RĂSPUNSUL FINAL destinat clientului:
-- Dacă la început există gândire internă SAU o primă variantă preliminară care este reluată/reformulată mai jos în răspunsul final, pune indexul liniei unde începe varianta finală.
-- Dacă textul este deja un singur răspuns curat, fără gândire internă și fără dublură la început, returnează 0.
-- Nu alege niciodată un index care ar lăsa doar linia finală „Vă rog, vedeți...”.`,
+      systemInstruction: `Primești textul returnat de SiboGPT, împărțit în paragrafe numerotate de la 0 la ${paragraphs.length - 1}.
+Din cauza modului "thinking" din Gemini/WordPress AI Engine, la începutul textului pot apărea unul sau mai multe paragrafe de GÂNDIRE INTERNĂ înaintea răspunsului final destinat clientului:
+1. Paragrafe de gândire în ENGLEZĂ (ex.: „I need to evaluate...”, „From my experience...”, „The user asks...”, „Let's check...”) înaintea răspunsului final în ROMÂNĂ.
+2. Monolog intern în română la persoana I singular sau a III-a (ex.: „Trebuie să verific...”, „Din experiența mea...”, „Clientul întreabă...”, „Respect regulile...”) — răspunsul final Sibotherm se adresează direct clientului cu „dvs.” și la persoana I plural („propunem”, „sugerăm”).
+3. O primă ciornă-rezumat (cu sau fără titlu bold „**...**”) urmată de răspunsul final care reia aceeași explicație de la capăt și se încheie de regulă cu „Vă rog, vedeți...”.
+
+Returnează JSON cu "startParagraphIndex" = indexul exact al primului paragraf din RĂSPUNSUL FINAL destinat clientului:
+- Dacă primele paragrafe reprezintă gândire internă sau o dublură preliminară, returnează indexul unde începe răspunsul final curat.
+- Dacă textul începe deja direct cu răspunsul final către client (fără gândire și fără dublură), returnează 0.
+- Nu alege niciodată un index care ar lăsa doar rândul final „Vă rog, vedeți...”.`,
       temperature: 0,
       thinkingConfig: { thinkingBudget: 0 },
       responseMimeType: "application/json",
       responseSchema: {
         type: Type.OBJECT,
         properties: {
-          startEntryIndex: { type: Type.INTEGER }
+          startParagraphIndex: { type: Type.INTEGER }
         },
-        required: ["startEntryIndex"]
+        required: ["startParagraphIndex"]
       }
     };
 
@@ -232,14 +367,14 @@ Returnează JSON cu "startEntryIndex" = indexul exact al primei linii din RĂSPU
     try {
       res = await ai.models.generateContent({
         model: "gemini-2.5-flash",
-        contents: numberedLines,
+        contents: promptContents,
         config: promptConfig
       });
-    } catch (sdkErr) {
+    } catch (_sdkErr) {
       const { thinkingConfig, ...fallbackConfig } = promptConfig;
       res = await ai.models.generateContent({
         model: "gemini-2.5-flash",
-        contents: numberedLines,
+        contents: promptContents,
         config: fallbackConfig
       });
     }
@@ -247,14 +382,14 @@ Returnează JSON cu "startEntryIndex" = indexul exact al primei linii din RĂSPU
     const jsonMatch = String(res.text || "").match(/\{[\s\S]*\}/);
     if (jsonMatch) {
       const parsed = JSON.parse(jsonMatch[0]);
-      const idx = Number(parsed.startEntryIndex);
-      if (Number.isInteger(idx) && idx > 0 && idx < entries.length) {
-        const candidateSlice = rawLines.slice(entries[idx].rawIdx).join("\n").trim();
+      const idx = Number(parsed.startParagraphIndex);
+      if (Number.isInteger(idx) && idx > 0 && idx < paragraphs.length) {
+        const candidateSlice = paragraphs.slice(idx).join("\n\n").trim();
         const onlyClosingLink =
-          /^vă rog,\s*vedeți\b/i.test(candidateSlice) && candidateSlice.split("\n").length <= 2;
+          /^vă rog,\s*vedeți\b/i.test(candidateSlice) && paragraphs.length - idx <= 1;
 
         if (candidateSlice && !onlyClosingLink) {
-          return stripThinkingDeterministic(candidateSlice);
+          return stripThinkingDeterministic(candidateSlice, question);
         }
       }
     }
@@ -278,7 +413,7 @@ async function querySiboGptSafe({ question, clientProfile, subject, retries = 1 
 
       console.log(`🔍 [SIBOGPT RAW] (${rawText.length} chr): ${rawText.slice(0, 220).replace(/\n/g, " ⏎ ")}...`);
 
-      const cleaned = await cleanSiboGptAnswer(rawText);
+      const cleaned = await cleanSiboGptAnswer(rawText, question);
       if (cleaned) {
         console.log(`✂️ [SIBOGPT CURĂȚAT] (${cleaned.length} chr): ${cleaned.slice(0, 220).replace(/\n/g, " ⏎ ")}...`);
         return {
@@ -551,6 +686,32 @@ async function processThread(threadId, { force = false } = {}) {
       return { status: "skipped_label" };
     }
 
+    const isWhatsAppThread = subject.includes("WhatsApp");
+
+    // PASUL 2 (activ automat dacă fișierul temaProiect.js este prezent în proiect)
+    if (temaProiect && typeof temaProiect.tryHandleTemaProiectThread === "function") {
+      try {
+        const temaOutcome = await temaProiect.tryHandleTemaProiectThread({
+          oAuth2Client,
+          gmail,
+          gmailHelper,
+          ai,
+          threadId,
+          nonDraftMessages,
+          lastRealMsg,
+          senderEmail,
+          subject,
+          threadLabelSet,
+          isWhatsAppThread
+        });
+        if (temaOutcome?.handled) {
+          return temaOutcome.result;
+        }
+      } catch (temaErr) {
+        console.error(`⚠️ [TEMA PROIECT] Eroare în temaProiect, continui pe Pasul 1: ${temaErr.message}`);
+      }
+    }
+
     // Verificăm cine a semnat ultimul nostru mail trimis (SENT) din acest fir
     const lastRealMsgLabelSet = new Set(gmailHelper.getLabelNames(lastRealMsg.labelIds));
     let lastSentMsg = null;
@@ -566,8 +727,6 @@ async function processThread(threadId, { force = false } = {}) {
       const sentBody = repairMojibake(gmailHelper.extractBodyText(lastSentMsg.payload));
       replyColleagueLabel = detectColleagueLabelFromSentText(sentBody);
     }
-
-    const isWhatsAppThread = subject.includes("WhatsApp");
 
     // 1. Recunoaștere beneficiar: cod în Google Contacts SAU etichete reale deja existente în Gmail
     const contactName = gmailHelper.getContactByEmail(senderEmail);
@@ -594,8 +753,6 @@ async function processThread(threadId, { force = false } = {}) {
 
     const isExistingBeneficiary = hasContactCode || clientLabels.length > 0;
 
-    // PASUL 1: Dacă nu este beneficiar existent, nu generăm ciornă tehnică,
-    // dar aplicăm eticheta colegului (#Fl) dacă a răspuns la un mail semnat de Flavius.
     if (!isExistingBeneficiary) {
       if (replyColleagueLabel && !lastRealMsgLabelSet.has(replyColleagueLabel)) {
         try {
@@ -720,7 +877,7 @@ REGULI OBLIGATORII:
     }
 
     // 3. Aplicare etichete:
-    // - #Fl (sau alt coleg) dacă ultimul nostru mail SENT din fir a fost semnat de acel coleg;
+    // - #Fl / #Bo / #Co / #Că / #Ed / #So după semnătura ultimului nostru mail SENT din fir;
     // - etichetele existente ale beneficiarului DOAR dacă firul curent nu avea deja etichete de beneficiar.
     const labelsToApply = new Set();
 
@@ -849,7 +1006,9 @@ async function pollGmailHistory() {
   }
 }
 
-app.get("/", (_req, res) => res.send("Sibo-AI activ (Pasul 1 - Beneficiari)"));
+app.get("/", (_req, res) =>
+  res.send(`Sibo-AI activ (Pasul 1${temaProiect ? " + Pasul 2 Temă proiect" : ""})`)
+);
 
 app.get("/test", async (req, res) => {
   try {
@@ -869,15 +1028,42 @@ app.get("/test", async (req, res) => {
   }
 });
 
+app.get("/test-tema", async (req, res) => {
+  try {
+    const email = (req.query.email || "").trim();
+    if (!email) return res.status(400).send("Adaugă ?email=adresa@exemplu.com");
+    if (temaProiect && typeof temaProiect.refreshTemaResponses === "function") {
+      await temaProiect.refreshTemaResponses(oAuth2Client, { force: true });
+    }
+    const list = await gmail.users.threads.list({
+      userId: "me",
+      q: `from:${email} -subject:SMSForwarder`,
+      maxResults: 1
+    });
+    const threadId = list.data.threads?.[0]?.id;
+    if (!threadId) return res.status(404).send(`Nu am găsit fir de la ${email}`);
+    const outcome = await processThread(threadId, { force: true });
+    res.json(outcome);
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
 const PORT = process.env.PORT || 10000;
 app.listen(PORT, async () => {
-  console.log(`🚀 Sibo-AI pornit pe portul ${PORT} (Pasul 1: Beneficiari)`);
+  console.log(`🚀 Sibo-AI pornit pe portul ${PORT}`);
   const profile = await gmail.users.getProfile({ userId: "me" });
   lastHistoryId = profile.data.historyId;
   await gmailHelper.syncMetadata(oAuth2Client);
   await refreshKnowledge(oAuth2Client);
+  if (temaProiect && typeof temaProiect.refreshTemaResponses === "function") {
+    await temaProiect.refreshTemaResponses(oAuth2Client, { force: true });
+  }
 
   setInterval(pollGmailHistory, 15000);
   setInterval(() => gmailHelper.syncMetadata(oAuth2Client), 1800000);
   setInterval(() => refreshKnowledge(oAuth2Client), 1800000);
+  if (temaProiect && typeof temaProiect.refreshTemaResponses === "function") {
+    setInterval(() => temaProiect.refreshTemaResponses(oAuth2Client), 180000);
+  }
 });
